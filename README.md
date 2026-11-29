@@ -14,33 +14,47 @@ wish tkincus.tcl
 
 Without nix: `apt install tk tcllib` (or equivalent) and run `wish tkincus.tcl`.
 
-| Variable        | Default      | Meaning |
-|-----------------|--------------|---------|
-| `TKINCUS_INCUS` | `incus`      | command prefix for incus, e.g. `sudo -n incus` |
-| `TKINCUS_TERM`  | auto-detect  | terminal prefix for Shell/Console; the incus argv is appended (e.g. `foot`, `kitty`, `xterm -e`) |
+| Variable        | Default                  | Meaning |
+|-----------------|--------------------------|---------|
+| `TKINCUS_INCUS` | `incus`                  | command prefix for incus, e.g. `sudo -n incus` |
+| `TKINCUS_TERM`  | `x-terminal-emulator -e` | terminal prefix for Shell/Console; the incus argv is appended (e.g. `foot`, `kitty`, `xterm -e`) |
 
 ## Features
 
-- Tree: remote → instances, with state, type, project, IPv4, memory
-  (used / `limits.memory`), `limits.cpu`, snapshot count.
-- Remote rows: server version, address, host RAM used/total, CPU cores;
-  unreachable remotes are greyed out (timeout 20 s) without blocking the UI.
-- All `incus` calls are asynchronous; every command is shown in the log pane.
-- Actions (toolbar, *Instance* menu, right click; multi-selection works):
-  start, stop, force stop, restart, pause, resume, shell, text console,
-  VGA console (VMs), info, snapshot, copy/move between remotes, delete.
-- New instance (launch/init) on any remote with image, VM, CPU/memory limits, profiles.
-- Details window (double-click, Enter, *Details* button), one per instance:
-  - **Info**: `incus info`.
-  - **Base**: description, `limits.cpu`, `limits.memory`, `boot.autostart`,
-    profiles. Shows the effective value when it comes from a profile; an empty
-    field unsets the key. Only changed fields are sent (`config set/unset`,
-    `config set --property description=`, `profile assign`), in sequence,
-    stopping at the first error.
-  - **YAML**: `incus config show` / `incus config edit`. Unsaved edits survive
-    background reloads and failed saves; closing asks before discarding.
-  - **Snapshots**: list, create, restore, rename, delete (multi-select).
-- *All projects* toggle (`--all-projects`), auto-refresh interval (0 = off).
+- Tree: remote → instances, with state, type, IPv4, memory
+  (used / `limits.memory`), `limits.cpu`; instances outside the
+  `default` project show it next to the name. Columns scale with the window. Remote rows show
+  address, host RAM used/total and CPU cores; unreachable remotes are greyed
+  out after a 20 s timeout without blocking the UI.
+- Every incus command runs asynchronously and is shown in the log pane.
+- Toolbar / right-click (multi-selection works): start, stop, force stop,
+  restart, pause, resume, shell, console (VGA for VMs, text in a terminal for
+  containers), details, settings, delete.
+- New instance on any remote: image, VM, CPU/memory limits, profiles, start or not.
+- **Settings…**: CPU/memory limits, autostart, description, profiles; shows
+  the value inherited from profiles; empty = unset. Only changed values are sent.
+- **Details** window (double-click / Enter): Info (`incus info`), YAML
+  (`incus config show` / `config edit`; unsaved edits survive reloads and
+  failed saves), Snapshots (create, restore, delete).
+- Copy/move between remotes is left to the CLI (`incus copy` / `incus move`).
+- *All projects* toggle, auto-refresh interval (0 = off).
 
 Keys: F5 refresh, Ctrl+N new, Del delete, Enter/double-click details,
 Esc closes the details window, Ctrl+Q quit.
+
+## Code layout
+
+Async calls use coroutines: `go cmd args` starts `cmd` in a coroutine, and
+inside it `incus ?-t ms? ?-in data? args` runs the CLI without blocking the
+GUI and returns `{ok output}`. Tree item ids are `remote` and
+`remote/project/instance`. Toolbar and context menu are built from the
+`ACTIONS` table.
+
+## Tests
+
+`tests/smoke.tcl` drives the GUI end-to-end against a real daemon under Xvfb
+(see the header for the instances it expects):
+
+```sh
+TKINCUS_INCUS="sudo -n incus" tests/run.sh
+```
