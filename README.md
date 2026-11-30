@@ -25,7 +25,7 @@ Without nix: `apt install tk tcllib` (or equivalent) and run `wish tkincus.tcl`.
 
 - Tree: remote → instances, with state, type, IPv4, memory
   (used / `limits.memory`), `limits.cpu`; instances outside the
-  `default` project show it next to the name. Columns scale with the window. Remote rows show
+  `default` project show it next to the name. Columns scale with the window. Connection rows show
   address, host RAM used/total and CPU cores; unreachable remotes are greyed
   out after a 20 s timeout without blocking the UI.
 - Every incus command runs asynchronously and is shown in the log pane.
@@ -47,7 +47,8 @@ Esc closes the details window, Ctrl+Q quit.
 ## SSH hosts
 
 Hosts that don't expose the Incus API over HTTPS can be added over SSH
-(toolbar *SSH host…*, or edit the hosts file; right-click a host to remove it):
+(toolbar *Add SSH host…*, or edit the hosts file; right-click a host to
+remove it). The dialogs rewrite the file, so comments in it are lost:
 
 ```
 # ~/.config/tkincus/hosts:  name  ssh-destination  ?incus-socket?
@@ -65,19 +66,28 @@ works as for remotes, including Shell and text console (`ssh -t`).
   full access, or `incus` for the restricted per-user socket).
 - Port, key, jump host etc. come from `~/.ssh/config`.
 - One shared ssh connection per host (`ControlMaster`, socket in
-  `$XDG_RUNTIME_DIR/tkincus/`), closed after 10 idle minutes.
-- VGA console of VMs: tkincus opens a temporary ssh forward of the host's
-  incus socket (the third field) and runs the local `incus console --type=vga`
-  through it with a throw-away client config; both are removed when the
-  viewer closes. Needs the local `incus` client and `remote-viewer` or `spicy`.
+  `$XDG_RUNTIME_DIR/tkincus/`). It is closed when you quit tkincus or remove
+  the host (and after 10 idle minutes if tkincus crashed). Quitting also ends
+  open VGA consoles of SSH hosts, which use that connection.
+- VGA console of VMs: tkincus adds a forward of the host's incus socket (the
+  third field) to the shared ssh connection (`ssh -O forward`) and runs the
+  local `incus console --type=vga` through it with a throw-away client config;
+  both are removed when the viewer closes. Needs the local `incus` client and
+  `remote-viewer` or `spicy`.
 
 ## Code layout
 
-Async calls use coroutines: `go cmd args` starts `cmd` in a coroutine, and
-inside it `incus ?-t ms? ?-in data? args` runs the CLI without blocking the
-GUI and returns `{ok output}`. Tree item ids are `remote` and
-`remote/project/instance`. Toolbar and context menu are built from the
-`ACTIONS` table.
+`tkincus.tcl` is one file, top-down; the comment at its top explains the
+design. In short:
+
+- **Connections** are incus remotes or SSH hosts. `incus_argv conn …` decides
+  how to run the CLI for a connection (`incus …` or `ssh host incus …`), and
+  `ref conn` how that CLI names it (`conn:` or `local:`).
+- **Async calls** use coroutines: `go proc args` runs a proc as a coroutine;
+  inside it `incus conn args` (changes), `incus_get` (reads, with timeout) and
+  `incus_json` (reads JSON) yield until the command finishes.
+- **Tree ids** are `conn` and `conn/project/instance`.
+- **Actions** (toolbar buttons and context menus) come from the `ACTIONS` table.
 
 ## Tests
 

@@ -61,7 +61,7 @@ check "tkt-1 running with IP" {[row $T status] eq "Running" && [string match 10.
 check "host memory shown" {[string match "* / *GiB" [row local mem]]}
 check "columns" {[.tree cget -columns] eq {status type ipv4 mem cpu}}
 check "toolbar glyphs" {[[lindex $::instbuttons 0] cget -text] eq "\u25b6 Start"}
-check "no glyphs in context menu" {[.ctx entrycget 1 -label] eq "Start"}
+check "no glyphs in instance menu" {[.instmenu entrycget 0 -label] eq "Start"}
 check "toolbar disabled without selection" {[[lindex $::instbuttons 0] instate disabled]}
 .tree selection set $T
 update
@@ -96,14 +96,14 @@ set t $w.nb.yaml.t
 set yaml [$t get 1.0 end-1c]
 $t delete 1.0 end
 $t insert end [string map [list "config:\n" "config:\n  user.test: yaml-ok\n"] $yaml]
-go d_load $w $T; idle
+go details_load $w $T; idle
 check "unsaved edits survive reload" {[string match *yaml-ok* [$t get 1.0 end]]}
-go d_save $w $T; idle
+go details_save $w $T; idle
 check "yaml saved" {[cfgget user.test] eq "yaml-ok" && ![$t edit modified]}
 $t insert 1.0 "not: valid: yaml\n"
-go d_save $w $T; idle
+go details_save $w $T; idle
 check "invalid yaml reported, edits kept" {[string match "saving YAML*" $::lastmsg] && [string match not:* [$t get 1.0 end]]}
-d_reload $w $T 1; idle
+details_reload $w $T 1; idle
 check "discard restores yaml" {![string match not:* [$t get 1.0 end]]}
 $w.nb select $w.nb.yaml
 shot 02-yaml
@@ -122,13 +122,13 @@ go snap_delete $w $T; idle
 check "snapshots deleted" {[$w.nb.snap.t children {}] eq ""}
 details $T info
 check "reopen raises same window" {$::win($T) eq $w && [$w.nb select] eq "$w.nb.info"}
-d_close $w $T
+details_close $w $T
 check "window closed" {![winfo exists $w]}
 sh {sudo -n incus config unset tkt-1 user.test}
 
 puts "== launch, delete"
 .tree selection set self
-answer {remote self name tkt-4 image images:alpine/3.22 mem 256MiB start 0}
+answer {conn self name tkt-4 image images:alpine/3.22 mem 256MiB start 0}
 act_launch; idle
 check "tkt-4 created with limit" {[.tree exists self/default/tkt-4] && [string match "* / 256MiB" [row self/default/tkt-4 mem]]}
 .tree selection set self/default/tkt-4
@@ -169,9 +169,9 @@ check "ssh error in log" {[string match "*sshdead: ssh: connect to host*" [.log 
 check "shared ssh connection running" {![catch {sh "$cfg(ssh) -o ControlPath=$cfg(rundir)/%C -O check tktest"}]}
 
 set words [list "a b" "it's" {$HOME} {q"uote} {back\slash} "new\nline" {;ls} {`id`}]
-lassign [incus_wait exec sshhost:tkt-1 --project default -- printf {%s|} {*}$words] ok out
+lassign [incus_wait sshhost exec local:tkt-1 --project default -- printf {%s|} {*}$words] ok out
 check "arguments survive ssh quoting" {$ok && $out eq "[join $words |]|"}
-lassign [incus_wait -in "line 1\nit's \$HOME\n" exec sshhost:tkt-1 --project default -- cat] ok out
+lassign [incus_wait -in "line 1\nit's \$HOME\n" sshhost exec local:tkt-1 --project default -- cat] ok out
 check "stdin through ssh" {$ok && $out eq "line 1\nit's \$HOME\n"}
 
 .tree selection set $S
@@ -192,7 +192,7 @@ check "snapshot through ssh" {[$w.nb.snap.t exists viassh]}
 $w.nb.snap.t selection set viassh
 go snap_delete $w $S; idle
 check "snapshot deleted through ssh" {![$w.nb.snap.t exists viassh]}
-d_close $w $S
+details_close $w $S
 
 file delete /tmp/tkincus-term.out
 act_shell
@@ -203,9 +203,9 @@ check "ssh shell command uses -t and local:" {[string match "*ssh *-t* tktest *i
 puts "== VGA console through an SSH tunnel"
 # tkt-1 is a container, so the server refuses VGA: the error proves the
 # request went through the tunnel.  (A fake remote-viewer is on PATH.)
-go ssh_vga $S; idle
+go vga_over_ssh $S; idle
 check "VGA request reached the server" {[string match "*only supported by virtual machines*" $::lastdetail]}
-check "tunnel and temp config removed" {[glob -nocomplain $cfg(rundir)/vga-*] eq "" && $::tunnels eq ""}
+check "forward and temp config removed" {[glob -nocomplain $cfg(rundir)/vga-*] eq "" && ![string match *vga-* [sh {ss -xl}]]}
 
 puts "== add / remove SSH host"
 answer {name sshtmp dest tktest}
@@ -213,8 +213,14 @@ act_add_host; idle
 check "added host is online" {[.tree exists sshtmp] && [row sshtmp status] eq "online"}
 check "hosts file updated" {[string match "*sshtmp tktest /var/lib/incus/unix.socket*" [sh "cat $cfg(hostsfile)"]]}
 .tree selection set sshtmp
-act_remove_host; idle
+act_remove_host
+# sshtmp and sshhost share one ssh connection (same destination): removing
+# sshtmp closes it, and the refresh reconnects sshhost.
+set closed [catch {sh "$cfg(ssh) -o ControlPath=$cfg(rundir)/%C -O check tktest"}]
+idle
+check "removing a host closes its ssh connection" {$closed}
 check "removed host gone" {![.tree exists sshtmp] && ![string match *sshtmp* [sh "cat $cfg(hostsfile)"]]}
+check "other host on the same destination reconnects" {[row sshhost status] eq "online"}
 
 shot 05-ssh
 
@@ -222,6 +228,15 @@ puts "== offline remote"
 if {[.tree exists deadhost]} {
     check "deadhost offline" {[row deadhost status] eq "offline"}
 }
+
+puts "== quit closes ssh connections"
+check "ssh connection open before quit" {![catch {sh "$cfg(ssh) -o ControlPath=$cfg(rundir)/%C -O check tktest"}]}
+rename exit real_exit
+proc exit {args} {}
+quit
+rename exit {}
+rename real_exit exit
+check "no ssh connection left after quit" {[catch {sh "$cfg(ssh) -o ControlPath=$cfg(rundir)/%C -O check tktest"}]}
 
 puts "\n$failures failure(s)"
 exit [expr {$failures > 0}]

@@ -1,8 +1,18 @@
 #!/usr/bin/env wish
-# tkincus — a minimal virt-manager-like GUI for several non-clustered Incus
-# remotes.  It drives the `incus` CLI, so remotes, certificates and projects
-# come from the normal client configuration (~/.config/incus).
+# tkincus — a minimal virt-manager-like GUI for Incus on several machines.
 #
+# How it works
+#   * Everything goes through the `incus` command-line client; its JSON
+#     output is parsed with tcllib's json package.
+#   * A "connection" is either
+#       - an incus remote from the client configuration (`incus remote list`),
+#       - or an SSH host from cfg(hostsfile): its commands run as
+#         `ssh host incus ...`, where the host is its own "local:" remote.
+#   * Commands never block the GUI: [go] runs a proc as a coroutine, and
+#     inside it [incus] yields until the command has finished.
+#   * Tree rows: a connection has the id "conn", an instance "conn/project/name".
+#
+# Environment
 #   TKINCUS_INCUS  incus command prefix      (default "incus", e.g. "sudo -n incus")
 #   TKINCUS_TERM   terminal command prefix   (default "x-terminal-emulator -e")
 #   TKINCUS_SSH    ssh command prefix        (default "ssh")
@@ -10,6 +20,8 @@
 
 package require Tk 8.6
 package require json
+
+# ------------------------------------------------------ configuration, state
 
 proc getenv {name default} {
     expr {[info exists ::env($name)] ? $::env($name) : $default}
@@ -28,10 +40,19 @@ array set cfg [list \
     images      {images:debian/13 images:debian/12 images:ubuntu/24.04
                  images:alpine/3.22 images:fedora/42 images:archlinux}]
 
-# ---------------------------------------------------------------- helpers
+set hosts {}          ;# SSH hosts: name -> {dest ssh-destination sock incus-socket}
+array set busy {}     ;# connection -> 1, or "again", while it is being refreshed
+array set win {}      ;# instance id -> its details window
+array set status {}   ;# details window -> its status line
+array set form {}     ;# variables of form dialogs: "$w,$key"
+set instbuttons {}    ;# toolbar buttons that need a selected instance
+set seq 0             ;# counter for unique widget and directory names
+set jobseq 0          ;# counter for coroutine names
 
-# Nested dict get that returns "" for missing keys and JSON null.
-proc dg {d args} {
+# ------------------------------------------------------------------- helpers
+
+# Get a value from parsed JSON; "" for missing keys and null.
+proc jget {d args} {
     if {[catch {dict get $d {*}$args} v] || $v eq "null"} { return "" }
     return $v
 }
@@ -68,29 +89,14 @@ proc confirm {message detail} {
                -default no -title tkincus -message $message -detail $detail] eq "yes"}
 }
 
-# Return from the caller if window w has been closed meanwhile.
-proc alive {w} {
-    if {![winfo exists $w]} { return -code return }
-}
+# ---------------------------------------------------------- running commands
 
-# --------------------------------------------------------- running incus
-
-# Run a command in a new coroutine, so that it can use [incus] below.
+# Run a proc as a coroutine, so that it can use [run] and [incus].
 proc go {args} { coroutine ::job[incr ::jobseq] {*}$args }
 
-# Inside a coroutine: run `incus ?-t ms? ?-in data? args...` without
-# blocking the GUI.  Returns {ok output}; stderr is merged into output.
-proc incus {args} {
-    set opts {}
-    while {[lindex $args 0] in {-t -in}} {
-        lappend opts {*}[lrange $args 0 1]
-        set args [lrange $args 2 end]
-    }
-    log "\$ incus [join $args]"
-    run {*}$opts {*}[incus_argv 0 {*}$args]
-}
-
-# Inside a coroutine: run `?-t ms? ?-in data? argv...` like [incus] above.
+# Inside a coroutine: run `?-t ms? ?-in data? argv...` without blocking the
+# GUI; -t kills it after ms, -in feeds data to stdin.  Returns {ok output},
+# with stderr merged into output.
 proc run {args} {
     set redirect [list < /dev/null]
     set timeout 0
@@ -124,12 +130,77 @@ proc run {args} {
     return [list $ok $out]
 }
 
-# Inside a coroutine: run one incus command for an action, report the
-# outcome and refresh the given remotes.  Returns 1 on success.
-proc do {what remotes args} {
-    lassign [incus {*}$args] ok out
+proc is_ssh {conn} { dict exists $::hosts $conn }
+
+# The remote name under which the incus CLI serving conn knows it.
+proc ref {conn} { expr {[is_ssh $conn] ? "local" : $conn} }
+
+# incus CLI arguments addressing instance id.
+proc target {id} {
+    lassign [split $id /] conn p n
+    list [ref $conn]:$n --project $p
+}
+
+proc conn_of {id} { lindex [split $id /] 0 }
+
+# ssh argv; options in opts come first, so they override the defaults.  One
+# shared connection per host, closed after 10 idle minutes.
+proc ssh_cmd {opts dest args} {
+    list {*}$::cfg(ssh) {*}$opts -o BatchMode=yes -o ConnectTimeout=5 \
+        -o ServerAliveInterval=15 -o ControlMaster=auto \
+        -o ControlPath=$::cfg(rundir)/%C -o ControlPersist=10m $dest {*}$args
+}
+
+# Close the shared ssh connection of SSH host conn, if open.  This only
+# talks to the local control socket, so it returns at once.
+proc ssh_close {conn} {
+    set argv [ssh_cmd {-O exit} [dict get $::hosts $conn dest]]
+    if {![catch {exec {*}$argv 2>@1}]} { log "closed the ssh connection of $conn" }
+}
+
+# Quote words for the remote shell, which gets ssh's command as one string.
+proc shquote {args} {
+    join [lmap w $args {string cat ' [string map [list ' {'\''}] $w] '}]
+}
+
+# argv running `incus args...` for connection conn: locally, or on the SSH
+# host via ssh (tty: allocate a terminal, for shells and consoles).
+proc incus_argv {conn tty args} {
+    if {![is_ssh $conn]} { return [list {*}$::cfg(incus) {*}$args] }
+    ssh_cmd [expr {$tty ? "-t" : ""}] [dict get $::hosts $conn dest] \
+        [shquote incus {*}$args]
+}
+
+# Inside a coroutine: run `incus args...` for conn (conn "" = locally), with
+# the options of [run].  Returns {ok output}.
+proc incus {args} {
+    set opts {}
+    while {[lindex $args 0] in {-t -in}} {
+        set args [lassign $args opt val]
+        lappend opts $opt $val
+    }
+    set args [lassign $args conn]
+    set via [expr {[is_ssh $conn] ? "   (on $conn via ssh)" : ""}]
+    log "\$ incus [join $args]$via"
+    run {*}$opts {*}[incus_argv $conn 0 {*}$args]
+}
+
+# Inside a coroutine: read-only incus command, with timeout.
+proc incus_get {conn args} { incus -t $::cfg(timeout) $conn {*}$args }
+
+# Like [incus_get] for JSON output: returns {ok dict}, or {0 error}.
+proc incus_json {conn args} {
+    lassign [incus_get $conn {*}$args] ok out
+    if {$ok && [catch {json::json2dict $out} out]} { set ok 0 }
+    list $ok $out
+}
+
+# Inside a coroutine: run an incus command for an action on conn, log or
+# report the outcome, refresh conn.  Returns 1 on success.
+proc act_run {conn what args} {
+    lassign [incus $conn {*}$args] ok out
     if {$ok} { log "ok: $what" } else { fail $what $out }
-    foreach r $remotes { refresh $r }
+    refresh $conn
     return $ok
 }
 
@@ -141,14 +212,9 @@ proc spawn {args} {
     }
 }
 
-# ------------------------------------------------------------- SSH hosts
-#
-# Hosts reached over ssh, listed in cfg(hostsfile) one per line:
-#     name  ssh-destination  ?incus-socket?
-# They are not incus remotes: their commands run the incus CLI on the host
-# itself via ssh, where the host is its own "local:" remote.  ssh connection
-# sharing keeps one connection per host open, closing it after 10 idle minutes.
+# --------------------------------------------------------------- connections
 
+# SSH hosts file, one host per line:  name  ssh-destination  ?incus-socket?
 proc load_hosts {} {
     set ::hosts {}
     if {[catch {open $::cfg(hostsfile)} f]} return
@@ -156,84 +222,396 @@ proc load_hosts {} {
         lassign [regexp -all -inline {\S+} $line] name dest sock
         if {$dest eq "" || [string match #* $name]} continue
         if {$sock eq ""} { set sock /var/lib/incus/unix.socket }
-        dict set ::hosts $name [list $dest $sock]
+        dict set ::hosts $name [dict create dest $dest sock $sock]
     }
     close $f
 }
 
-# ssh argv; options in opts come first, so they override the defaults.
-proc ssh_cmd {opts dest args} {
-    list {*}$::cfg(ssh) {*}$opts -o BatchMode=yes -o ConnectTimeout=5 \
-        -o ServerAliveInterval=15 -o ControlMaster=auto \
-        -o ControlPath=$::cfg(rundir)/%C -o ControlPersist=10m $dest {*}$args
-}
-
-# Quote words for the remote shell, which gets ssh's command as one string.
-proc shquote {words} {
-    join [lmap w $words {string cat ' [string map [list ' {'\''}] $w] '}]
-}
-
-# argv running `incus args...`.  If an argument names an SSH host
-# ("host:..."), it runs on that host via ssh (-t if tty, for terminals).
-proc incus_argv {tty args} {
-    set host ""
-    set args [lmap a $args {
-        if {[regexp {^([^:/]+):(.*)$} $a -> h rest] && [dict exists $::hosts $h]} {
-            set host $h
-            set a local:$rest
-        }
-        set a
-    }]
-    if {$host eq ""} { return [list {*}$::cfg(incus) {*}$args] }
-    ssh_cmd [expr {$tty ? "-t" : ""}] [lindex [dict get $::hosts $host] 0] \
-        [shquote [list incus {*}$args]]
-}
-
-proc have_viewer {} {
-    if {[auto_execok remote-viewer] eq "" && [auto_execok spicy] eq ""} {
-        fail "VGA console" "Install remote-viewer (virt-viewer) or spicy."
-        return 0
+proc save_hosts {} {
+    file mkdir [file dirname $::cfg(hostsfile)]
+    set f [open $::cfg(hostsfile) w]
+    puts $f "# tkincus SSH hosts:  name  ssh-destination  incus-socket"
+    dict for {name h} $::hosts {
+        puts $f "$name [dict get $h dest] [dict get $h sock]"
     }
-    return 1
+    close $f
+}
+
+proc refresh_all {} { go reload_connections }
+
+# Coroutine: sync the top-level rows with remotes and SSH hosts, refresh all.
+proc reload_connections {} {
+    lassign [incus_json "" remote list --format json] ok remotes
+    if {!$ok} {
+        log "remote list failed: [firstline $remotes]"
+        set remotes {}
+    }
+    set conns {}
+    foreach name [lsort -dictionary [dict keys $remotes]] {
+        if {[jget $remotes $name Protocol] eq "incus"} {
+            dict set conns $name [jget $remotes $name Addr]
+        }
+    }
+    load_hosts
+    dict for {name h} $::hosts {
+        if {[dict exists $conns $name]} {
+            log "SSH host $name ignored: an incus remote has the same name"
+            dict unset ::hosts $name
+        } else {
+            dict set conns $name "ssh [dict get $h dest]"
+        }
+    }
+    foreach conn [.tree children {}] {
+        if {![dict exists $conns $conn]} { .tree delete $conn }
+    }
+    dict for {conn addr} $conns {
+        if {![.tree exists $conn]} {
+            .tree insert {} end -id $conn -text $conn -open 1 -tags conn \
+                -values [list … "" $addr]
+        }
+        refresh $conn
+    }
+}
+
+# Refresh one connection; if it is already being refreshed, again afterwards.
+proc refresh {conn} {
+    if {[info exists ::busy($conn)]} {
+        set ::busy($conn) again
+        return
+    }
+    set ::busy($conn) 1
+    go refresh_conn $conn
+}
+
+proc refresh_conn {conn} {
+    try {
+        set argv [list list [ref $conn]: --format json]
+        if {$::cfg(allprojects)} { lappend argv --all-projects }
+        lassign [incus_json $conn {*}$argv] ok instances
+        if {![.tree exists $conn]} return
+        if {!$ok} {
+            mark_offline $conn $instances
+            return
+        }
+        fill_conn $conn $instances
+        lassign [incus_json $conn query [ref $conn]:/1.0/resources] ok res
+        if {$ok && [.tree exists $conn]} {
+            .tree set $conn mem "[human [jget $res memory used]] / [human [jget $res memory total]]"
+            .tree set $conn cpu "[jget $res cpu total] cores"
+        }
+    } finally {
+        set again [expr {$::busy($conn) eq "again"}]
+        unset ::busy($conn)
+        if {$again} { refresh $conn }
+    }
+}
+
+proc mark_offline {conn err} {
+    .tree item $conn -tags {conn offline}
+    .tree set $conn status offline
+    foreach item [.tree children $conn] { .tree item $item -tags offline }
+    log "$conn: [firstline $err]"
+}
+
+# Replace the instance rows of conn, keeping the selection.
+proc fill_conn {conn instances} {
+    set sel [.tree selection]
+    .tree delete [.tree children $conn]
+    set running 0
+    foreach row [lsort -dictionary -index 0 [lmap i $instances {inst_row $conn $i}]] {
+        lassign $row id name status values
+        .tree insert $conn end -id $id -text $name -values $values -tags [list $status]
+        if {$status eq "Running"} { incr running }
+    }
+    .tree item $conn -text "$conn  ($running/[llength $instances])" -tags conn
+    .tree set $conn status online
+    .tree selection set [lmap id $sel {expr {[.tree exists $id] ? $id : [continue]}}]
+}
+
+# Instance JSON -> {id label status {column values}}.
+proc inst_row {conn inst} {
+    set ips {}
+    dict for {ifname iface} [jget $inst state network] {
+        if {$ifname eq "lo"} continue
+        foreach a [jget $iface addresses] {
+            if {[jget $a family] eq "inet" && [jget $a scope] eq "global"} {
+                lappend ips [jget $a address]
+            }
+        }
+    }
+    set status [jget $inst status]
+    set used   [jget $inst state memory usage]
+    set mem    [expr {$status eq "Running" && $used > 0 ? [human $used] : "—"}]
+    set limit  [jget $inst expanded_config limits.memory]
+    if {$limit ne ""} { append mem " / $limit" }
+    set cpu    [jget $inst expanded_config limits.cpu]
+    set type   [expr {[jget $inst type] eq "virtual-machine" ? "VM" : "CT"}]
+    set p      [jget $inst project]
+    set n      [jget $inst name]
+    set label  [expr {$p eq "default" ? $n : "$n ($p)"}]
+    list $conn/$p/$n $label $status [list $status $type [join $ips ", "] $mem \
+        [expr {$cpu eq "" ? "—" : $cpu}]]
+}
+
+# --------------------------------------------------------------- main window
+
+# Actions: label, toolbar glyph, where, command.  where: t = toolbar,
+# i = instance menu (needs a selected instance), c = connection menu.
+set ACTIONS [subst -nocommands -novariables {
+    New…                \u271a  tc  act_launch
+    "Add SSH host…"     \u21c4  tc  act_add_host
+    "Remove SSH host…"  {}      c   act_remove_host
+    Refresh             \u21bb  tc  refresh_all
+    -                   {}      ti  {}
+    Start               \u25b6  ti  {act start}
+    Stop                \u25a0  ti  {act stop}
+    "Force stop"        {}      i   {act stop --force}
+    Restart             \u27f3  ti  {act restart}
+    Pause               {}      i   {act pause}
+    Resume              {}      i   {act resume}
+    -                   {}      ti  {}
+    Shell               \u276f  ti  act_shell
+    Console             \u25a3  ti  act_console
+    Details             \u2139  ti  act_details
+    Settings…           {}      i   act_settings
+    -                   {}      ti  {}
+    Delete…             \u2716  ti  act_delete
+}]
+
+# Relative column widths: on resize every column gets its share of the width.
+set COLUMN_WEIGHTS {#0 3  status 2  type 1  ipv4 4  mem 4  cpu 2}
+
+proc build {} {
+    wm title . tkincus
+    wm geometry . 1150x650
+    ttk::style configure Treeview -rowheight [expr {[font metrics TkDefaultFont -linespace] + 6}]
+    option add *tearOff 0
+
+    # toolbar and context menus, from ACTIONS
+    ttk::frame .tb -padding 4
+    menu .instmenu
+    menu .connmenu
+    foreach {label glyph where cmd} $::ACTIONS {
+        if {$label eq "-"} {
+            pack [ttk::separator .tb.s[incr ::seq] -orient vertical] -side left -fill y -padx 4
+            if {[.instmenu index end] ne "none"} { .instmenu add separator }
+            continue
+        }
+        if {[string match *t* $where]} {
+            set b [ttk::button .tb.b[incr ::seq] -text [string trim "$glyph $label"] \
+                       -command $cmd -style Toolbutton]
+            pack $b -side left
+            if {[string match *i* $where]} { lappend ::instbuttons $b }
+        }
+        if {[string match *i* $where]} { .instmenu add command -label $label -command $cmd }
+        if {[string match *c* $where]} { .connmenu add command -label $label -command $cmd }
+    }
+    pack [ttk::label .tb.ivu -text s] \
+         [ttk::spinbox .tb.iv -from 0 -to 3600 -increment 5 -width 5 \
+              -textvariable cfg(interval)] \
+         [ttk::label .tb.ivl -text "Auto-refresh:"] -side right
+    pack [ttk::checkbutton .tb.allp -text "All projects" -variable cfg(allprojects) \
+              -command refresh_all] -side right -padx 8
+
+    # instance tree
+    ttk::frame .main
+    ttk::treeview .tree -columns {status type ipv4 mem cpu} \
+        -selectmode extended -yscrollcommand {.main.y set}
+    ttk::scrollbar .main.y -command {.tree yview}
+    foreach {col title} {#0 Name status State type Type ipv4 IPv4
+                         mem "Memory (used / limit)" cpu CPU} {
+        .tree heading $col -text $title -anchor w
+        .tree column $col -anchor w -minwidth 40
+    }
+    .tree tag configure conn    -font TkHeadingFont
+    .tree tag configure offline -foreground gray50
+    .tree tag configure Running -foreground forestgreen
+    .tree tag configure Stopped -foreground gray45
+    .tree tag configure Frozen  -foreground steelblue
+    .tree tag configure Error   -foreground firebrick
+    grid .tree .main.y -in .main -sticky nsew
+    grid columnconfigure .main 0 -weight 1
+    grid rowconfigure .main 0 -weight 1
+
+    # command log
+    text .log -height 6 -font TkFixedFont -state disabled -wrap none
+
+    pack .tb -fill x
+    pack .log -side bottom -fill x
+    pack .main -fill both -expand 1
+
+    bind .tree <Configure> {resize_columns %w}
+    bind .tree <<TreeviewSelect>> update_buttons
+    bind .tree <Double-1> { if {[string match */* [%W identify item %x %y]]} { act_details; break } }
+    bind .tree <Return> act_details
+    bind .tree <Delete> act_delete
+    bind .tree <Button-3> { popup %x %y %X %Y }
+    bind . <F5> refresh_all
+    bind . <Control-n> act_launch
+    bind . <Control-q> quit
+    wm protocol . WM_DELETE_WINDOW quit
+    update_buttons
+}
+
+proc resize_columns {width} {
+    set total [tcl::mathop::+ {*}[dict values $::COLUMN_WEIGHTS]]
+    dict for {col weight} $::COLUMN_WEIGHTS {
+        .tree column $col -width [expr {max(40, ($width - 4) * $weight / $total)}]
+    }
+}
+
+proc popup {x y X Y} {
+    set item [.tree identify item $x $y]
+    if {$item eq ""} return
+    if {$item ni [.tree selection]} { .tree selection set $item }
+    tk_popup [expr {[string match */* $item] ? ".instmenu" : ".connmenu"}] $X $Y
+}
+
+# Selected instance ids (connection rows are ignored).
+proc selected {} { lsearch -all -inline [.tree selection] */* }
+
+proc update_buttons {} {
+    set state [expr {[llength [selected]] ? "!disabled" : "disabled"}]
+    foreach b $::instbuttons { $b state $state }
+}
+
+proc autorefresh {} {
+    set s $::cfg(interval)
+    if {[string is integer -strict $s] && $s > 0} { refresh_all } else { set s 5 }
+    after [expr {$s * 1000}] autorefresh
+}
+
+# ------------------------------------------------------------------- actions
+
+proc act {verb args} {
+    foreach id [selected] {
+        go act_run [conn_of $id] "$verb $id" $verb {*}[target $id] {*}$args
+    }
+}
+
+proc act_delete {} {
+    set ids [selected]
+    if {![llength $ids] || ![confirm "Delete [llength $ids] instance(s)?" \
+            "[join $ids \n]\n\nRunning instances are force-stopped."]} return
+    foreach id $ids {
+        go act_run [conn_of $id] "delete $id" delete --force {*}[target $id]
+    }
+}
+
+proc act_shell {} {
+    set sh {command -v bash >/dev/null && exec bash -l || exec sh -l}
+    foreach id [selected] {
+        spawn {*}$::cfg(term) {*}[incus_argv [conn_of $id] 1 exec {*}[target $id] -- sh -c $sh]
+    }
+}
+
+# Graphical console for VMs, text console in a terminal for containers.
+proc act_console {} {
+    foreach id [selected] {
+        set conn [conn_of $id]
+        if {[.tree set $id type] ne "VM"} {
+            spawn {*}$::cfg(term) {*}[incus_argv $conn 1 console {*}[target $id]]
+        } elseif {[auto_execok remote-viewer] eq "" && [auto_execok spicy] eq ""} {
+            fail "VGA console" "Install remote-viewer (virt-viewer) or spicy."
+            return
+        } elseif {[is_ssh $conn]} {
+            go vga_over_ssh $id
+        } else {
+            spawn {*}[incus_argv $conn 0 console {*}[target $id] --type=vga]
+        }
+    }
 }
 
 # Coroutine: VGA console of VM id on an SSH host.  The local incus client
-# reaches the host's incus socket through a temporary ssh forward and a
-# throw-away client config; both go away when the viewer is closed.
-proc ssh_vga {id} {
-    lassign [split $id /] h p n
-    lassign [dict get $::hosts $h] dest sock
+# reaches the host's incus socket through a socket forward added to the
+# shared ssh connection, with a throw-away client configuration.
+proc vga_over_ssh {id} {
+    lassign [split $id /] conn p n
+    set dest [dict get $::hosts $conn dest]
     set dir $::cfg(rundir)/vga-[incr ::seq]
+    set forward [list -L $dir/incus.sock:[dict get $::hosts $conn sock]]
     file mkdir $dir
-    set argv [ssh_cmd [list -N -o ControlMaster=no -o ControlPath=none \
-                           -o ExitOnForwardFailure=yes -L $dir/incus.sock:$sock] $dest]
-    log "\$ [join $argv]"
-    set tunnel [open |[list {*}$argv < /dev/null 2>@1] r]
-    fconfigure $tunnel -blocking 0
-    lappend ::tunnels [pid $tunnel]
-    set out ""
-    for {set i 0} {$i < 100 && ![file exists $dir/incus.sock]} {incr i} {
-        after 100 [info coroutine]
-        yield
-        append out [read $tunnel]
-        if {[eof $tunnel]} break
+    set f [open $dir/config.yml w]
+    puts $f "remotes:\n  host:\n    addr: unix://$dir/incus.sock\n    protocol: incus"
+    close $f
+    # The first command makes sure the shared connection is up.
+    foreach argv [list [ssh_cmd {} $dest true] [ssh_cmd [list -O forward {*}$forward] $dest]] {
+        log "\$ [join $argv]"
+        lassign [run {*}$argv] ok out
+        if {!$ok} break
     }
-    if {[file exists $dir/incus.sock]} {
-        set f [open $dir/config.yml w]
-        puts $f "remotes:\n  host:\n    addr: unix://$dir/incus.sock\n    protocol: incus"
-        close $f
-        log "\$ incus console $h:$n --type=vga  (through the tunnel)"
+    if {$ok} {
+        log "\$ incus console $conn:$n --type=vga   (through the forward)"
         lassign [run env INCUS_CONF=$dir [lindex $::cfg(incus) end] \
                      console host:$n --project $p --type=vga] ok out
-        if {!$ok} { fail "VGA console of $h:$n" $out }
-    } else {
-        fail "SSH tunnel to $h" $out
+        run {*}[ssh_cmd [list -O cancel {*}$forward] $dest]
     }
-    set pids [pid $tunnel]
-    catch {exec kill {*}$pids}
-    catch {close $tunnel}
-    set ::tunnels [lsearch -all -inline -not $::tunnels $pids]
+    if {!$ok} { fail "VGA console of $conn:$n" $out }
     file delete -force $dir
+}
+
+proc act_details {} { foreach id [selected] { details $id } }
+proc act_settings {} { foreach id [selected] { go settings $id } }
+
+proc act_launch {} {
+    set conns [.tree children {}]
+    set conn [conn_of [lindex [.tree selection] 0]]
+    if {$conn eq ""} { set conn [lindex $conns 0] }
+    set f [form "New instance" [list \
+        [list conn     Connection                         combo  $conn $conns] \
+        [list project  "Project (empty = default)"        entry  ""] \
+        [list name     "Name (empty = random)"            entry  ""] \
+        [list image    Image                              ecombo [lindex $::cfg(images) 0] $::cfg(images)] \
+        [list vm       "Virtual machine"                  check  0] \
+        [list cpu      "CPU limit"                        entry  ""] \
+        [list mem      "Memory limit (e.g. 2GiB)"         entry  ""] \
+        [list profiles "Profiles (empty = default)"       entry  ""] \
+        [list start    "Start after creation"             check  1]]]
+    if {$f eq "" || [dict get $f image] eq ""} return
+    dict with f {}
+    set argv [list [expr {$start ? "launch" : "init"}] $image [ref $conn]:$name]
+    if {$project ne ""} { lappend argv --project $project }
+    if {$vm}            { lappend argv --vm }
+    if {$cpu ne ""}     { lappend argv -c limits.cpu=$cpu }
+    if {$mem ne ""}     { lappend argv -c limits.memory=$mem }
+    foreach prof $profiles { lappend argv -p $prof }
+    go act_run $conn "create $image on $conn" {*}$argv
+}
+
+# Coroutine: edit limits, autostart, description and profiles of instance id.
+proc settings {id} {
+    lassign [split $id /] conn p n
+    lassign [incus_json $conn query "[ref $conn]:/1.0/instances/$n?project=$p"] ok d
+    if {!$ok} { fail "loading $id" $d; return }
+    set fields {}
+    foreach {key label} {limits.cpu "CPU limit" limits.memory "Memory limit"
+                         boot.autostart "Autostart (true/false)"} {
+        set eff [jget $d expanded_config $key]
+        if {[jget $d config $key] eq "" && $eff ne ""} { append label " (profile: $eff)" }
+        lappend fields [list $key $label entry [jget $d config $key]]
+    }
+    lappend fields [list description Description entry [jget $d description]] \
+                   [list profiles Profiles entry [join [jget $d profiles]]]
+    set f [form "Settings of $conn:$n  (empty = unset)" $fields]
+    if {$f eq ""} return
+
+    set cmds {}
+    foreach key {limits.cpu limits.memory boot.autostart} {
+        set v [dict get $f $key]
+        if {$v eq [jget $d config $key]} continue
+        lappend cmds [expr {$v eq "" ? [list config unset {*}[target $id] $key]
+                                     : [list config set {*}[target $id] $key=$v]}]
+    }
+    if {[dict get $f description] ne [jget $d description]} {
+        lappend cmds [list config set {*}[target $id] \
+                          description=[dict get $f description] --property]
+    }
+    if {[dict get $f profiles] ne [join [jget $d profiles]]} {
+        lappend cmds [list profile assign {*}[target $id] [join [dict get $f profiles] ,]]
+    }
+    foreach argv $cmds {
+        if {![act_run $conn "update $id" {*}$argv]} break
+    }
 }
 
 proc act_add_host {} {
@@ -248,305 +626,27 @@ proc act_add_host {} {
         fail "adding SSH host" "Need a new name (letters, digits, . _ -) and a destination."
         return
     }
-    file mkdir [file dirname $::cfg(hostsfile)]
-    set fh [open $::cfg(hostsfile) a]
-    puts $fh "$name $dest $sock"
-    close $fh
+    load_hosts
+    dict set ::hosts $name [dict create dest $dest sock $sock]
+    save_hosts
     refresh_all
 }
 
 proc act_remove_host {} {
-    set h [lindex [.tree selection] 0]
-    if {![dict exists $::hosts $h]} {
-        fail "removing $h" "Not an SSH host; incus remotes are removed with `incus remote remove`."
+    set conn [lindex [.tree selection] 0]
+    if {![is_ssh $conn]} {
+        fail "removing $conn" "Not an SSH host; incus remotes are removed with `incus remote remove`."
         return
     }
-    if {![confirm "Remove SSH host $h?" "It is removed from $::cfg(hostsfile)."]} return
-    set fh [open $::cfg(hostsfile)]
-    set lines [split [read -nonewline $fh] \n]
-    close $fh
-    set fh [open $::cfg(hostsfile) w]
-    foreach line $lines {
-        if {[lindex [regexp -all -inline {\S+} $line] 0] ne $h} { puts $fh $line }
-    }
-    close $fh
-    catch {exec {*}[ssh_cmd {-O exit} [lindex [dict get $::hosts $h] 0]] 2>@1}
+    if {![confirm "Remove SSH host $conn?" "It is removed from $::cfg(hostsfile)."]} return
+    ssh_close $conn
+    load_hosts
+    dict unset ::hosts $conn
+    save_hosts
     refresh_all
 }
 
-# Quit, closing VGA tunnels (shared ssh connections expire by themselves).
-proc quit {} {
-    foreach p $::tunnels { catch {exec kill $p} }
-    exit
-}
-set tunnels {}
-set hosts {}
-
-# ------------------------------------------------------------- the model
-#
-# Tree item ids: a remote row is "remote", an instance row is
-# "remote/project/name" (Incus does not allow "/" in these names).
-
-proc remote_of {id} { lindex [split $id /] 0 }
-
-# incus CLI arguments addressing instance id.
-proc target {id} {
-    lassign [split $id /] r p n
-    list $r:$n --project $p
-}
-
-proc selected {} { lsearch -all -inline [.tree selection] */* }
-
-# Remotes speaking the incus protocol, as a dict name -> address.
-proc load_remotes {} {
-    catch {exec {*}$::cfg(incus) remote list --format json < /dev/null 2>@1} out
-    if {[catch {json::json2dict $out} all]} {
-        log "remote list failed: [firstline $out]"
-        return {}
-    }
-    set remotes {}
-    foreach name [lsort -dictionary [dict keys $all]] {
-        if {[dg $all $name Protocol] eq "incus"} {
-            dict set remotes $name [dg $all $name Addr]
-        }
-    }
-    return $remotes
-}
-
-proc refresh_all {} {
-    set remotes [load_remotes]
-    load_hosts
-    dict for {h dest} $::hosts {
-        if {[dict exists $remotes $h]} {
-            log "SSH host $h ignored: an incus remote has the same name"
-            dict unset ::hosts $h
-        } else {
-            dict set remotes $h "ssh [lindex $dest 0]"
-        }
-    }
-    foreach r [.tree children {}] {
-        if {![dict exists $remotes $r]} { .tree delete $r }
-    }
-    dict for {r addr} $remotes {
-        if {![.tree exists $r]} {
-            .tree insert {} end -id $r -text $r -open 1 -tags remote \
-                -values [list … "" $addr]
-        }
-        refresh $r
-    }
-}
-
-# Refresh one remote; if it is already being refreshed, do it again after.
-proc refresh {r} {
-    if {[info exists ::busy($r)]} {
-        set ::busy($r) again
-        return
-    }
-    set ::busy($r) 1
-    go refresh_remote $r
-}
-
-proc refresh_remote {r} {
-    try {
-        set argv [list list $r: --format json]
-        if {$::cfg(allprojects)} { lappend argv --all-projects }
-        lassign [incus -t $::cfg(timeout) {*}$argv] ok out
-        if {![.tree exists $r]} return
-        if {!$ok || [catch {json::json2dict $out} instances]} {
-            mark_offline $r $out
-            return
-        }
-        fill_remote $r $instances
-        lassign [incus -t $::cfg(timeout) query $r:/1.0/resources] ok out
-        if {$ok && [.tree exists $r] && ![catch {json::json2dict $out} res]} {
-            .tree set $r mem "[human [dg $res memory used]] / [human [dg $res memory total]]"
-            .tree set $r cpu "[dg $res cpu total] cores"
-        }
-    } finally {
-        set again [expr {$::busy($r) eq "again"}]
-        unset ::busy($r)
-        if {$again} { refresh $r }
-    }
-}
-
-proc mark_offline {r err} {
-    .tree item $r -tags {remote offline}
-    .tree set $r status offline
-    foreach item [.tree children $r] { .tree item $item -tags offline }
-    log "$r: [firstline $err]"
-}
-
-# Replace the children of remote r, keeping the selection.
-proc fill_remote {r instances} {
-    set sel [.tree selection]
-    .tree delete [.tree children $r]
-    set running 0
-    foreach row [lsort -dictionary -index 0 [lmap i $instances {inst_row $r $i}]] {
-        lassign $row id name status values
-        .tree insert $r end -id $id -text $name -values $values -tags [list $status]
-        if {$status eq "Running"} { incr running }
-    }
-    .tree item $r -text "$r  ($running/[llength $instances])" -tags remote
-    .tree set $r status online
-    .tree selection set [lmap id $sel {expr {[.tree exists $id] ? $id : [continue]}}]
-}
-
-# Instance JSON -> {id name status {column values}}.
-proc inst_row {r inst} {
-    set ips {}
-    dict for {ifname iface} [dg $inst state network] {
-        if {$ifname eq "lo"} continue
-        foreach a [dg $iface addresses] {
-            if {[dg $a family] eq "inet" && [dg $a scope] eq "global"} {
-                lappend ips [dg $a address]
-            }
-        }
-    }
-    set status [dg $inst status]
-    set used   [dg $inst state memory usage]
-    set mem    [expr {$status eq "Running" && $used > 0 ? [human $used] : "—"}]
-    set limit  [dg $inst expanded_config limits.memory]
-    if {$limit ne ""} { append mem " / $limit" }
-    set cpu    [dg $inst expanded_config limits.cpu]
-    set type   [expr {[dg $inst type] eq "virtual-machine" ? "VM" : "CT"}]
-    set p      [dg $inst project]
-    set n      [dg $inst name]
-    set label  [expr {$p eq "default" ? $n : "$n ($p)"}]
-    list $r/$p/$n $label $status [list $status $type [join $ips ", "] $mem \
-        [expr {$cpu eq "" ? "—" : $cpu}]]
-}
-
-# --------------------------------------------------------------- actions
-
-# label, flags (t = toolbar, c = context menu, i = needs an instance), command
-set ACTIONS {
-    New          t    act_launch
-    "SSH host…"  t    act_add_host
-    Refresh      t    refresh_all
-    -            tc   {}
-    Start        tci  {act start}
-    Stop         tci  {act stop}
-    "Force stop" c    {act stop --force}
-    Restart      tci  {act restart}
-    Pause        c    {act pause}
-    Resume       c    {act resume}
-    -            tc   {}
-    Shell        tci  act_shell
-    Console      tci  act_console
-    Details      tci  act_details
-    Settings…    c    act_settings
-    -            tc   {}
-    Delete…      tci  act_delete
-}
-
-# Glyphs prefixed to toolbar labels (not used in the context menu).
-set TOOLBAR_GLYPHS [dict create \
-    New \u271a  "SSH host…" \u21c4  Refresh \u21bb  Start \u25b6  Stop \u25a0  Restart \u27f3 \
-    Shell \u276f  Console \u25a3  Details \u2139  Delete… \u2716]
-
-proc act {verb args} {
-    foreach id [selected] {
-        go do "$verb $id" [remote_of $id] $verb {*}[target $id] {*}$args
-    }
-}
-
-proc act_delete {} {
-    set ids [selected]
-    if {![llength $ids] || ![confirm "Delete [llength $ids] instance(s)?" \
-            "[join $ids \n]\n\nRunning instances are force-stopped."]} return
-    foreach id $ids {
-        go do "delete $id" [remote_of $id] delete --force {*}[target $id]
-    }
-}
-
-proc act_shell {} {
-    set sh {command -v bash >/dev/null && exec bash -l || exec sh -l}
-    foreach id [selected] {
-        spawn {*}$::cfg(term) {*}[incus_argv 1 exec {*}[target $id] -- sh -c $sh]
-    }
-}
-
-# Graphical console for VMs, text console in a terminal for containers.
-proc act_console {} {
-    foreach id [selected] {
-        if {[.tree set $id type] ne "VM"} {
-            spawn {*}$::cfg(term) {*}[incus_argv 1 console {*}[target $id]]
-        } elseif {![have_viewer]} {
-            return
-        } elseif {[dict exists $::hosts [remote_of $id]]} {
-            go ssh_vga $id
-        } else {
-            spawn {*}$::cfg(incus) console {*}[target $id] --type=vga
-        }
-    }
-}
-
-proc act_details {} { foreach id [selected] { details $id } }
-proc act_settings {} { foreach id [selected] { go settings $id } }
-
-proc act_launch {} {
-    set remotes [.tree children {}]
-    set r [remote_of [lindex [.tree selection] 0]]
-    if {$r eq ""} { set r [lindex $remotes 0] }
-    set f [form "New instance" [list \
-        [list remote   Remote                             combo  $r $remotes] \
-        [list project  "Project (empty = remote default)" entry  ""] \
-        [list name     "Name (empty = random)"            entry  ""] \
-        [list image    Image                              ecombo [lindex $::cfg(images) 0] $::cfg(images)] \
-        [list vm       "Virtual machine"                  check  0] \
-        [list cpu      "CPU limit"                        entry  ""] \
-        [list mem      "Memory limit (e.g. 2GiB)"         entry  ""] \
-        [list profiles "Profiles (empty = default)"       entry  ""] \
-        [list start    "Start after creation"             check  1]]]
-    if {$f eq "" || [dict get $f image] eq ""} return
-    dict with f {}
-    set argv [list [expr {$start ? "launch" : "init"}] $image $remote:$name]
-    if {$project ne ""} { lappend argv --project $project }
-    if {$vm}            { lappend argv --vm }
-    if {$cpu ne ""}     { lappend argv -c limits.cpu=$cpu }
-    if {$mem ne ""}     { lappend argv -c limits.memory=$mem }
-    foreach prof $profiles { lappend argv -p $prof }
-    go do "create $image on $remote" [list $remote] {*}$argv
-}
-
-# Coroutine: edit limits, autostart, description and profiles of instance id.
-proc settings {id} {
-    lassign [split $id /] r p n
-    lassign [incus -t $::cfg(timeout) query "$r:/1.0/instances/$n?project=$p"] ok out
-    if {!$ok || [catch {json::json2dict $out} d]} { fail "loading $r:$n" $out; return }
-    set fields {}
-    foreach {key label} {limits.cpu "CPU limit" limits.memory "Memory limit"
-                         boot.autostart "Autostart (true/false)"} {
-        set eff [dg $d expanded_config $key]
-        if {[dg $d config $key] eq "" && $eff ne ""} { append label " (profile: $eff)" }
-        lappend fields [list $key $label entry [dg $d config $key]]
-    }
-    lappend fields [list description Description entry [dg $d description]] \
-                   [list profiles Profiles entry [join [dg $d profiles]]]
-    set f [form "Settings of $r:$n  (empty = unset)" $fields]
-    if {$f eq ""} return
-
-    set cmds {}
-    foreach key {limits.cpu limits.memory boot.autostart} {
-        set v [dict get $f $key]
-        if {$v eq [dg $d config $key]} continue
-        lappend cmds [expr {$v eq "" ? [list config unset {*}[target $id] $key]
-                                     : [list config set {*}[target $id] $key=$v]}]
-    }
-    if {[dict get $f description] ne [dg $d description]} {
-        lappend cmds [list config set {*}[target $id] \
-                          description=[dict get $f description] --property]
-    }
-    if {[dict get $f profiles] ne [join [dg $d profiles]]} {
-        lappend cmds [list profile assign {*}[target $id] [join [dict get $f profiles] ,]]
-    }
-    foreach argv $cmds {
-        if {![do "update $r:$n" {} {*}$argv]} break
-    }
-    refresh $r
-}
-
-# ------------------------------------------------- instance details window
+# ---------------------------------------------------- instance details window
 
 proc details {id {tab info}} {
     if {[info exists ::win($id)] && [winfo exists $::win($id)]} {
@@ -558,8 +658,8 @@ proc details {id {tab info}} {
     }
     set w [toplevel .d[incr ::seq]]
     set ::win($id) $w
-    lassign [split $id /] r p n
-    wm title $w "$r:$n  ($p)"
+    lassign [split $id /] conn p n
+    wm title $w "$conn:$n  ($p)"
     wm geometry $w 820x560
     ttk::notebook $w.nb
     foreach {name label} {info Info yaml YAML snap Snapshots} {
@@ -567,8 +667,8 @@ proc details {id {tab info}} {
     }
     textpane $w.nb.info -state disabled
     textpane $w.nb.yaml -undo 1
-    buttons $w.nb.yaml.b [list Save [list go d_save $w $id] \
-                              "Discard changes" [list d_reload $w $id 1]]
+    buttons $w.nb.yaml.b [list Save [list go details_save $w $id] \
+                              "Discard changes" [list details_reload $w $id 1]]
     grid $w.nb.yaml.b - -sticky w -pady 4
 
     set t [ttk::treeview $w.nb.snap.t -columns {created stateful} -selectmode extended]
@@ -582,15 +682,15 @@ proc details {id {tab info}} {
     pack $t -fill both -expand 1
 
     ttk::label $w.status -textvariable ::status($w)
-    buttons $w.b [list Settings… [list go d_settings $w $id] \
-                       Reload    [list d_reload $w $id 1] \
-                       Close     [list d_close $w $id]]
+    buttons $w.b [list Settings… [list go details_settings $w $id] \
+                       Reload    [list details_reload $w $id 1] \
+                       Close     [list details_close $w $id]]
     pack $w.b -side bottom -anchor e -padx 6 -pady 4
     pack $w.nb -fill both -expand 1 -padx 6 -pady 6
-    bind $w <Escape> [list d_close $w $id]
-    wm protocol $w WM_DELETE_WINDOW [list d_close $w $id]
+    bind $w <Escape> [list details_close $w $id]
+    wm protocol $w WM_DELETE_WINDOW [list details_close $w $id]
     $w.nb select $w.nb.$tab
-    go d_load $w $id
+    go details_load $w $id
 }
 
 # Text widget with scrollbars filling frame f, as $f.t.
@@ -624,35 +724,37 @@ proc settext {t text} {
 
 proc yaml_modified {w} { $w.nb.yaml.t edit modified }
 
-proc d_close {w id} {
+proc details_close {w id} {
     if {[yaml_modified $w] && ![confirm "Discard unsaved YAML changes?" ""]} return
     unset -nocomplain ::win($id) ::status($w)
     destroy $w
 }
 
-proc d_reload {w id {force 0}} {
+proc details_reload {w id {force 0}} {
     if {$force && [yaml_modified $w] && ![confirm "Discard unsaved YAML changes?" ""]} return
-    go d_load $w $id $force
+    go details_load $w $id $force
 }
 
 # Coroutine: (re)load all tabs.  Unsaved YAML edits are kept unless force.
-proc d_load {w id {force 0}} {
-    lassign [incus -t $::cfg(timeout) info {*}[target $id]] ok out
-    alive $w
+# After every command the window may have been closed meanwhile.
+proc details_load {w id {force 0}} {
+    set conn [conn_of $id]
+    lassign [incus_get $conn info {*}[target $id]] ok out
+    if {![winfo exists $w]} return
     settext $w.nb.info.t $out
     if {$force || ![yaml_modified $w]} {
-        lassign [incus -t $::cfg(timeout) config show {*}[target $id]] ok out
-        alive $w
+        lassign [incus_get $conn config show {*}[target $id]] ok out
+        if {![winfo exists $w]} return
         settext $w.nb.yaml.t $out
         $w.nb.yaml.t edit reset
         $w.nb.yaml.t edit modified 0
     }
-    lassign [incus -t $::cfg(timeout) snapshot list {*}[target $id] --format json] ok out
-    alive $w
+    lassign [incus_json $conn snapshot list {*}[target $id] --format json] ok snaps
+    if {![winfo exists $w]} return
     set t $w.nb.snap.t
     $t delete [$t children {}]
-    if {$ok && ![catch {json::json2dict $out} snaps]} {
-        set rows [lmap s $snaps {list [dg $s created_at] [dg $s name] [dg $s stateful]}]
+    if {$ok} {
+        set rows [lmap s $snaps {list [jget $s created_at] [jget $s name] [jget $s stateful]}]
         foreach row [lsort -index 0 $rows] {
             lassign $row created name stateful
             regsub {^(.{10})T(.{8}).*} $created {\1 \2 UTC} created
@@ -665,29 +767,27 @@ proc d_load {w id {force 0}} {
 
 # Coroutine: run incus commands for the window, stop at the first failure,
 # then reload it.
-proc d_do {w id what cmds} {
+proc details_do {w id what cmds} {
     foreach argv $cmds {
-        if {![do $what [remote_of $id] {*}$argv]} break
+        if {![act_run [conn_of $id] $what {*}$argv]} break
     }
-    alive $w
-    d_load $w $id
+    if {[winfo exists $w]} { details_load $w $id }
 }
 
-proc d_save {w id} {
+proc details_save {w id} {
     set yaml [$w.nb.yaml.t get 1.0 end-1c]
-    lassign [incus -in $yaml config edit {*}[target $id]] ok out
+    lassign [incus -in $yaml [conn_of $id] config edit {*}[target $id]] ok out
     if {!$ok} { fail "saving YAML of $id (your edits are kept)" $out; return }
     log "ok: config edit $id"
-    alive $w
+    refresh [conn_of $id]
+    if {![winfo exists $w]} return
     $w.nb.yaml.t edit modified 0
-    refresh [remote_of $id]
-    d_load $w $id
+    details_load $w $id
 }
 
-proc d_settings {w id} {
+proc details_settings {w id} {
     settings $id
-    alive $w
-    d_load $w $id
+    if {[winfo exists $w]} { details_load $w $id }
 }
 
 proc snap_create {w id} {
@@ -698,25 +798,25 @@ proc snap_create {w id} {
     if {$f eq ""} return
     set argv [list snapshot create {*}[target $id] {*}[dict get $f name]]
     if {[dict get $f stateful]} { lappend argv --stateful }
-    d_do $w $id "snapshot $id" [list $argv]
+    details_do $w $id "snapshot $id" [list $argv]
 }
 
 proc snap_restore {w id} {
     set snap [lindex [$w.nb.snap.t selection] 0]
     if {$snap eq "" || ![confirm "Restore $id to snapshot \"$snap\"?" \
                              "The current state of the instance is lost."]} return
-    d_do $w $id "restore $id/$snap" [list [list snapshot restore {*}[target $id] $snap]]
+    details_do $w $id "restore $id/$snap" [list [list snapshot restore {*}[target $id] $snap]]
 }
 
 proc snap_delete {w id} {
     set snaps [$w.nb.snap.t selection]
     if {![llength $snaps] || ![confirm "Delete [llength $snaps] snapshot(s) of $id?" \
                                   [join $snaps \n]]} return
-    d_do $w $id "delete snapshot of $id" \
+    details_do $w $id "delete snapshot of $id" \
         [lmap s $snaps {list snapshot delete {*}[target $id] $s}]
 }
 
-# ------------------------------------------------------------ form dialog
+# --------------------------------------------------------------- form dialog
 
 # Modal form.  fields: list of {key label type default ?values?}, with type
 # entry | combo (read-only) | ecombo (editable) | check.
@@ -766,109 +866,12 @@ proc form {title fields {parent .}} {
     return $result
 }
 
-# ------------------------------------------------------------ main window
+# ---------------------------------------------------------------------- main
 
-proc build {} {
-    wm title . tkincus
-    wm geometry . 1150x650
-    ttk::style configure Treeview -rowheight [expr {[font metrics TkDefaultFont -linespace] + 6}]
-    option add *tearOff 0
-
-    # toolbar and instance context menu, both from ACTIONS
-    ttk::frame .tb -padding 4
-    menu .ctx
-    foreach {label flags cmd} $::ACTIONS {
-        set w .tb.b[incr ::seq]
-        if {$label eq "-"} {
-            pack [ttk::separator $w -orient vertical] -side left -fill y -padx 4
-            .ctx add separator
-            continue
-        }
-        if {[string match *t* $flags]} {
-            set text [string trim "[dg $::TOOLBAR_GLYPHS $label] $label"]
-            pack [ttk::button $w -text $text -command $cmd -style Toolbutton] -side left
-            if {[string match *i* $flags]} { lappend ::instbuttons $w }
-        }
-        if {[string match *c* $flags]} { .ctx add command -label $label -command $cmd }
-    }
-    menu .rctx
-    .rctx add command -label Refresh -command {refresh [lindex [.tree selection] 0]}
-    .rctx add command -label "New instance…" -command act_launch
-    .rctx add command -label "Add SSH host…" -command act_add_host
-    .rctx add command -label "Remove SSH host…" -command act_remove_host
-    pack [ttk::label .tb.ivu -text s] \
-         [ttk::spinbox .tb.iv -from 0 -to 3600 -increment 5 -width 5 \
-              -textvariable cfg(interval)] \
-         [ttk::label .tb.ivl -text "Auto-refresh:"] -side right
-    pack [ttk::checkbutton .tb.allp -text "All projects" -variable cfg(allprojects) \
-              -command refresh_all] -side right -padx 8
-
-    # instance tree
-    ttk::frame .main
-    ttk::treeview .tree -columns {status type ipv4 mem cpu} \
-        -selectmode extended -yscrollcommand {.main.y set}
-    ttk::scrollbar .main.y -command {.tree yview}
-    foreach {col title} {#0 Name status State type Type ipv4 IPv4
-                         mem "Memory (used / limit)" cpu CPU} {
-        .tree heading $col -text $title -anchor w
-        .tree column $col -anchor w -minwidth 40
-    }
-    bind .tree <Configure> {resize_columns %w}
-    .tree tag configure remote  -font TkHeadingFont
-    .tree tag configure offline -foreground gray50
-    .tree tag configure Running -foreground forestgreen
-    .tree tag configure Stopped -foreground gray45
-    .tree tag configure Frozen  -foreground steelblue
-    .tree tag configure Error   -foreground firebrick
-    grid .tree .main.y -in .main -sticky nsew
-    grid columnconfigure .main 0 -weight 1
-    grid rowconfigure .main 0 -weight 1
-
-    # command log
-    text .log -height 6 -font TkFixedFont -state disabled -wrap none
-
-    pack .tb -fill x
-    pack .log -side bottom -fill x
-    pack .main -fill both -expand 1
-
-    bind .tree <<TreeviewSelect>> update_buttons
-    bind .tree <Double-1> { if {[string match */* [%W identify item %x %y]]} { act_details; break } }
-    bind .tree <Return> act_details
-    bind .tree <Delete> act_delete
-    bind .tree <Button-3> { popup %x %y %X %Y }
-    bind . <F5> refresh_all
-    bind . <Control-n> act_launch
-    bind . <Control-q> quit
-    wm protocol . WM_DELETE_WINDOW quit
-    update_buttons
-}
-
-# Relative column widths: on resize every column gets its share of the width.
-set COLUMN_WEIGHTS {#0 3  status 2  type 1  ipv4 4  mem 4  cpu 2}
-
-proc resize_columns {width} {
-    set total [tcl::mathop::+ {*}[dict values $::COLUMN_WEIGHTS]]
-    dict for {col weight} $::COLUMN_WEIGHTS {
-        .tree column $col -width [expr {max(40, ($width - 4) * $weight / $total)}]
-    }
-}
-
-proc popup {x y X Y} {
-    set item [.tree identify item $x $y]
-    if {$item eq ""} return
-    if {$item ni [.tree selection]} { .tree selection set $item }
-    tk_popup [expr {[string match */* $item] ? ".ctx" : ".rctx"}] $X $Y
-}
-
-proc update_buttons {} {
-    set state [expr {[llength [selected]] ? "!disabled" : "disabled"}]
-    foreach b $::instbuttons { $b state $state }
-}
-
-proc autorefresh {} {
-    set s $::cfg(interval)
-    if {[string is integer -strict $s] && $s > 0} { refresh_all } else { set s 5 }
-    after [expr {$s * 1000}] autorefresh
+# Quit, closing the shared ssh connections (VGA forwards use them too).
+proc quit {} {
+    foreach conn [dict keys $::hosts] { ssh_close $conn }
+    exit
 }
 
 proc main {} {
