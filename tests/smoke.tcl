@@ -50,6 +50,8 @@ check "remote local online" {[row local status] eq "online"}
 check "t1 running with IP" {[row local/default/t1 status] eq "Running" && [string match 10.* [row local/default/t1 ipv4]]}
 check "t2 stopped" {[row local/default/t2 status] eq "Stopped"}
 check "host memory shown" {[string match "* / *GiB" [row local mem]]}
+check "toolbar glyphs" {[[lindex $::instbuttons 0] cget -text] eq "\u25b6 Start"}
+check "no glyphs in context menu" {[.ctx entrycget 1 -label] eq "Start"}
 check "toolbar disabled without selection" {[[lindex $::instbuttons 0] instate disabled]}
 .tree selection set local/default/t1
 update

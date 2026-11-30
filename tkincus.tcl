@@ -272,6 +272,11 @@ set ACTIONS {
     Delete…      tci  act_delete
 }
 
+# Glyphs prefixed to toolbar labels (not used in the context menu).
+set TOOLBAR_GLYPHS [dict create \
+    New \u271a  Refresh \u21bb  Start \u25b6  Stop \u25a0  Restart \u27f3 \
+    Shell \u276f  Console \u25a3  Details \u2139  Delete… \u2716]
+
 proc act {verb args} {
     foreach id [selected] {
         go do "$verb $id" [remote_of $id] $verb {*}[target $id] {*}$args
@@ -609,7 +614,8 @@ proc build {} {
             continue
         }
         if {[string match *t* $flags]} {
-            pack [ttk::button $w -text $label -command $cmd -style Toolbutton] -side left
+            set text [string trim "[dg $::TOOLBAR_GLYPHS $label] $label"]
+            pack [ttk::button $w -text $text -command $cmd -style Toolbutton] -side left
             if {[string match *i* $flags]} { lappend ::instbuttons $w }
         }
         if {[string match *c* $flags]} { .ctx add command -label $label -command $cmd }
