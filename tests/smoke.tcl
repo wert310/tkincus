@@ -143,6 +143,18 @@ check "image list without other architectures" {[lsearch -glob $::images(self) *
 act_delete; idle
 check "tkt-4 deleted" {![.tree exists self/default/tkt-4]}
 
+puts "== warnings on stderr do not break JSON"
+# Like incus's first-run notice or an ssh warning: printed on stderr.
+set saved $cfg(incus)
+set cfg(incus) [list sh -c {echo "To start your first container, try: incus launch images:debian/13" >&2; exec "$@"} x {*}$saved]
+go apply {{} { set ::result [incus_json local list local: --format json] }}
+idle
+check "JSON parsed despite a notice on stderr" {[lindex $::result 0] && [llength [lindex $::result 1]] > 0}
+go apply {{} { set ::result [incus_json local list nosuchremote: --format json] }}
+idle
+check "errors still report stderr" {![lindex $::result 0] && [string match "*nosuchremote*" [lindex $::result 1]]}
+set cfg(incus) $saved
+
 puts "== table layout"
 foreach geom {800x500 1250x650} {
     wm geometry . $geom

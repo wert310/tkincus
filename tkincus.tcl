@@ -95,8 +95,10 @@ proc confirm {message detail} {
 proc go {args} { coroutine ::job[incr ::jobseq] {*}$args }
 
 # Inside a coroutine: run `?-t ms? ?-in data? argv...` without blocking the
-# GUI; -t kills it after ms, -in feeds data to stdin.  Returns {ok output},
-# with stderr merged into output.
+# GUI; -t kills it after ms, -in feeds data to stdin.  Returns {ok output}:
+# on success stdout, on failure the error message (stderr).  stderr goes to
+# a file, so warnings (e.g. incus's first-run notice, ssh's) never end up
+# in output that is parsed as JSON.
 proc run {args} {
     set redirect [list < /dev/null]
     set timeout 0
@@ -104,7 +106,9 @@ proc run {args} {
         set args [lassign $args opt val]
         if {$opt eq "-t"} { set timeout $val } else { set redirect [list << $val] }
     }
-    if {[catch {open |[list {*}$args {*}$redirect 2>@1] r} fh]} {
+    set errfile $::cfg(rundir)/stderr-[incr ::seq]
+    if {[catch {open |[list {*}$args {*}$redirect 2> $errfile] r} fh]} {
+        file delete $errfile
         return [list 0 $fh]
     }
     fconfigure $fh -blocking 0
@@ -122,12 +126,18 @@ proc run {args} {
     after cancel $timer
     fconfigure $fh -blocking 1
     set ok [expr {![catch {close $fh} err]}]
-    if {!$ok && $timeout && [clock milliseconds] - $start >= $timeout} {
-        set out "timeout after [expr {$timeout / 1000}] s"
-    } elseif {!$ok && [string trim $out] eq ""} {
-        set out $err
+    set f [open $errfile]
+    set stderr [string trim [read $f]]
+    close $f
+    file delete $errfile
+    if {$ok} {
+        return [list 1 $out]
+    } elseif {$timeout && [clock milliseconds] - $start >= $timeout} {
+        return [list 0 "timeout after [expr {$timeout / 1000}] s"]
     }
-    return [list $ok $out]
+    foreach msg [list $stderr [string trim $out] $err] {
+        if {$msg ne ""} { return [list 0 $msg] }
+    }
 }
 
 proc is_ssh {conn} { dict exists $::hosts $conn }
