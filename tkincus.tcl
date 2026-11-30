@@ -5,6 +5,8 @@
 #
 #   TKINCUS_INCUS  incus command prefix      (default "incus", e.g. "sudo -n incus")
 #   TKINCUS_TERM   terminal command prefix   (default "x-terminal-emulator -e")
+#   TKINCUS_SSH    ssh command prefix        (default "ssh")
+#   TKINCUS_HOSTS  SSH hosts file            (default ~/.config/tkincus/hosts)
 
 package require Tk 8.6
 package require json
@@ -16,6 +18,10 @@ proc getenv {name default} {
 array set cfg [list \
     incus       [getenv TKINCUS_INCUS incus] \
     term        [getenv TKINCUS_TERM "x-terminal-emulator -e"] \
+    ssh         [getenv TKINCUS_SSH ssh] \
+    hostsfile   [getenv TKINCUS_HOSTS [file join $::env(HOME) .config tkincus hosts]] \
+    rundir      [expr {[info exists ::env(XDG_RUNTIME_DIR)]
+                       ? "$::env(XDG_RUNTIME_DIR)/tkincus" : "/tmp/tkincus-$::tcl_platform(user)"}] \
     timeout     20000 \
     interval    30 \
     allprojects 0 \
@@ -75,14 +81,24 @@ proc go {args} { coroutine ::job[incr ::jobseq] {*}$args }
 # Inside a coroutine: run `incus ?-t ms? ?-in data? args...` without
 # blocking the GUI.  Returns {ok output}; stderr is merged into output.
 proc incus {args} {
+    set opts {}
+    while {[lindex $args 0] in {-t -in}} {
+        lappend opts {*}[lrange $args 0 1]
+        set args [lrange $args 2 end]
+    }
+    log "\$ incus [join $args]"
+    run {*}$opts {*}[incus_argv 0 {*}$args]
+}
+
+# Inside a coroutine: run `?-t ms? ?-in data? argv...` like [incus] above.
+proc run {args} {
     set redirect [list < /dev/null]
     set timeout 0
     while {[lindex $args 0] in {-t -in}} {
         set args [lassign $args opt val]
         if {$opt eq "-t"} { set timeout $val } else { set redirect [list << $val] }
     }
-    log "\$ incus [join $args]"
-    if {[catch {open |[list {*}$::cfg(incus) {*}$args {*}$redirect 2>@1] r} fh]} {
+    if {[catch {open |[list {*}$args {*}$redirect 2>@1] r} fh]} {
         return [list 0 $fh]
     }
     fconfigure $fh -blocking 0
@@ -125,6 +141,147 @@ proc spawn {args} {
     }
 }
 
+# ------------------------------------------------------------- SSH hosts
+#
+# Hosts reached over ssh, listed in cfg(hostsfile) one per line:
+#     name  ssh-destination  ?incus-socket?
+# They are not incus remotes: their commands run the incus CLI on the host
+# itself via ssh, where the host is its own "local:" remote.  ssh connection
+# sharing keeps one connection per host open, closing it after 10 idle minutes.
+
+proc load_hosts {} {
+    set ::hosts {}
+    if {[catch {open $::cfg(hostsfile)} f]} return
+    foreach line [split [read $f] \n] {
+        lassign [regexp -all -inline {\S+} $line] name dest sock
+        if {$dest eq "" || [string match #* $name]} continue
+        if {$sock eq ""} { set sock /var/lib/incus/unix.socket }
+        dict set ::hosts $name [list $dest $sock]
+    }
+    close $f
+}
+
+# ssh argv; options in opts come first, so they override the defaults.
+proc ssh_cmd {opts dest args} {
+    list {*}$::cfg(ssh) {*}$opts -o BatchMode=yes -o ConnectTimeout=5 \
+        -o ServerAliveInterval=15 -o ControlMaster=auto \
+        -o ControlPath=$::cfg(rundir)/%C -o ControlPersist=10m $dest {*}$args
+}
+
+# Quote words for the remote shell, which gets ssh's command as one string.
+proc shquote {words} {
+    join [lmap w $words {string cat ' [string map [list ' {'\''}] $w] '}]
+}
+
+# argv running `incus args...`.  If an argument names an SSH host
+# ("host:..."), it runs on that host via ssh (-t if tty, for terminals).
+proc incus_argv {tty args} {
+    set host ""
+    set args [lmap a $args {
+        if {[regexp {^([^:/]+):(.*)$} $a -> h rest] && [dict exists $::hosts $h]} {
+            set host $h
+            set a local:$rest
+        }
+        set a
+    }]
+    if {$host eq ""} { return [list {*}$::cfg(incus) {*}$args] }
+    ssh_cmd [expr {$tty ? "-t" : ""}] [lindex [dict get $::hosts $host] 0] \
+        [shquote [list incus {*}$args]]
+}
+
+proc have_viewer {} {
+    if {[auto_execok remote-viewer] eq "" && [auto_execok spicy] eq ""} {
+        fail "VGA console" "Install remote-viewer (virt-viewer) or spicy."
+        return 0
+    }
+    return 1
+}
+
+# Coroutine: VGA console of VM id on an SSH host.  The local incus client
+# reaches the host's incus socket through a temporary ssh forward and a
+# throw-away client config; both go away when the viewer is closed.
+proc ssh_vga {id} {
+    lassign [split $id /] h p n
+    lassign [dict get $::hosts $h] dest sock
+    set dir $::cfg(rundir)/vga-[incr ::seq]
+    file mkdir $dir
+    set argv [ssh_cmd [list -N -o ControlMaster=no -o ControlPath=none \
+                           -o ExitOnForwardFailure=yes -L $dir/incus.sock:$sock] $dest]
+    log "\$ [join $argv]"
+    set tunnel [open |[list {*}$argv < /dev/null 2>@1] r]
+    fconfigure $tunnel -blocking 0
+    lappend ::tunnels [pid $tunnel]
+    set out ""
+    for {set i 0} {$i < 100 && ![file exists $dir/incus.sock]} {incr i} {
+        after 100 [info coroutine]
+        yield
+        append out [read $tunnel]
+        if {[eof $tunnel]} break
+    }
+    if {[file exists $dir/incus.sock]} {
+        set f [open $dir/config.yml w]
+        puts $f "remotes:\n  host:\n    addr: unix://$dir/incus.sock\n    protocol: incus"
+        close $f
+        log "\$ incus console $h:$n --type=vga  (through the tunnel)"
+        lassign [run env INCUS_CONF=$dir [lindex $::cfg(incus) end] \
+                     console host:$n --project $p --type=vga] ok out
+        if {!$ok} { fail "VGA console of $h:$n" $out }
+    } else {
+        fail "SSH tunnel to $h" $out
+    }
+    set pids [pid $tunnel]
+    catch {exec kill {*}$pids}
+    catch {close $tunnel}
+    set ::tunnels [lsearch -all -inline -not $::tunnels $pids]
+    file delete -force $dir
+}
+
+proc act_add_host {} {
+    set f [form "Add SSH host" {
+        {name "Name"                                     entry ""}
+        {dest "SSH destination (user@host or ssh alias)" entry ""}
+        {sock "Incus socket on the host"                 entry /var/lib/incus/unix.socket}
+    }]
+    if {$f eq ""} return
+    dict with f {}
+    if {![regexp {^[A-Za-z0-9._-]+$} $name] || $dest eq "" || [.tree exists $name]} {
+        fail "adding SSH host" "Need a new name (letters, digits, . _ -) and a destination."
+        return
+    }
+    file mkdir [file dirname $::cfg(hostsfile)]
+    set fh [open $::cfg(hostsfile) a]
+    puts $fh "$name $dest $sock"
+    close $fh
+    refresh_all
+}
+
+proc act_remove_host {} {
+    set h [lindex [.tree selection] 0]
+    if {![dict exists $::hosts $h]} {
+        fail "removing $h" "Not an SSH host; incus remotes are removed with `incus remote remove`."
+        return
+    }
+    if {![confirm "Remove SSH host $h?" "It is removed from $::cfg(hostsfile)."]} return
+    set fh [open $::cfg(hostsfile)]
+    set lines [split [read -nonewline $fh] \n]
+    close $fh
+    set fh [open $::cfg(hostsfile) w]
+    foreach line $lines {
+        if {[lindex [regexp -all -inline {\S+} $line] 0] ne $h} { puts $fh $line }
+    }
+    close $fh
+    catch {exec {*}[ssh_cmd {-O exit} [lindex [dict get $::hosts $h] 0]] 2>@1}
+    refresh_all
+}
+
+# Quit, closing VGA tunnels (shared ssh connections expire by themselves).
+proc quit {} {
+    foreach p $::tunnels { catch {exec kill $p} }
+    exit
+}
+set tunnels {}
+set hosts {}
+
 # ------------------------------------------------------------- the model
 #
 # Tree item ids: a remote row is "remote", an instance row is
@@ -158,6 +315,15 @@ proc load_remotes {} {
 
 proc refresh_all {} {
     set remotes [load_remotes]
+    load_hosts
+    dict for {h dest} $::hosts {
+        if {[dict exists $remotes $h]} {
+            log "SSH host $h ignored: an incus remote has the same name"
+            dict unset ::hosts $h
+        } else {
+            dict set remotes $h "ssh [lindex $dest 0]"
+        }
+    }
     foreach r [.tree children {}] {
         if {![dict exists $remotes $r]} { .tree delete $r }
     }
@@ -255,6 +421,7 @@ proc inst_row {r inst} {
 # label, flags (t = toolbar, c = context menu, i = needs an instance), command
 set ACTIONS {
     New          t    act_launch
+    "SSH host…"  t    act_add_host
     Refresh      t    refresh_all
     -            tc   {}
     Start        tci  {act start}
@@ -274,7 +441,7 @@ set ACTIONS {
 
 # Glyphs prefixed to toolbar labels (not used in the context menu).
 set TOOLBAR_GLYPHS [dict create \
-    New \u271a  Refresh \u21bb  Start \u25b6  Stop \u25a0  Restart \u27f3 \
+    New \u271a  "SSH host…" \u21c4  Refresh \u21bb  Start \u25b6  Stop \u25a0  Restart \u27f3 \
     Shell \u276f  Console \u25a3  Details \u2139  Delete… \u2716]
 
 proc act {verb args} {
@@ -295,17 +462,21 @@ proc act_delete {} {
 proc act_shell {} {
     set sh {command -v bash >/dev/null && exec bash -l || exec sh -l}
     foreach id [selected] {
-        spawn {*}$::cfg(term) {*}$::cfg(incus) exec {*}[target $id] -- sh -c $sh
+        spawn {*}$::cfg(term) {*}[incus_argv 1 exec {*}[target $id] -- sh -c $sh]
     }
 }
 
 # Graphical console for VMs, text console in a terminal for containers.
 proc act_console {} {
     foreach id [selected] {
-        if {[.tree set $id type] eq "VM"} {
-            spawn {*}$::cfg(incus) console {*}[target $id] --type=vga
+        if {[.tree set $id type] ne "VM"} {
+            spawn {*}$::cfg(term) {*}[incus_argv 1 console {*}[target $id]]
+        } elseif {![have_viewer]} {
+            return
+        } elseif {[dict exists $::hosts [remote_of $id]]} {
+            go ssh_vga $id
         } else {
-            spawn {*}$::cfg(term) {*}$::cfg(incus) console {*}[target $id]
+            spawn {*}$::cfg(incus) console {*}[target $id] --type=vga
         }
     }
 }
@@ -623,6 +794,8 @@ proc build {} {
     menu .rctx
     .rctx add command -label Refresh -command {refresh [lindex [.tree selection] 0]}
     .rctx add command -label "New instance…" -command act_launch
+    .rctx add command -label "Add SSH host…" -command act_add_host
+    .rctx add command -label "Remove SSH host…" -command act_remove_host
     pack [ttk::label .tb.ivu -text s] \
          [ttk::spinbox .tb.iv -from 0 -to 3600 -increment 5 -width 5 \
               -textvariable cfg(interval)] \
@@ -665,7 +838,8 @@ proc build {} {
     bind .tree <Button-3> { popup %x %y %X %Y }
     bind . <F5> refresh_all
     bind . <Control-n> act_launch
-    bind . <Control-q> exit
+    bind . <Control-q> quit
+    wm protocol . WM_DELETE_WINDOW quit
     update_buttons
 }
 
@@ -698,6 +872,8 @@ proc autorefresh {} {
 }
 
 proc main {} {
+    file mkdir $::cfg(rundir)
+    file attributes $::cfg(rundir) -permissions 0700
     build
     refresh_all
     after [expr {max(5, $::cfg(interval)) * 1000}] autorefresh

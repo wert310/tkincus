@@ -18,6 +18,8 @@ Without nix: `apt install tk tcllib` (or equivalent) and run `wish tkincus.tcl`.
 |-----------------|--------------------------|---------|
 | `TKINCUS_INCUS` | `incus`                  | command prefix for incus, e.g. `sudo -n incus` |
 | `TKINCUS_TERM`  | `x-terminal-emulator -e` | terminal prefix for Shell/Console; the incus argv is appended (e.g. `foot`, `kitty`, `xterm -e`) |
+| `TKINCUS_SSH`   | `ssh`                    | ssh command prefix for SSH hosts (e.g. `ssh -F ~/.ssh/other_config`) |
+| `TKINCUS_HOSTS` | `~/.config/tkincus/hosts` | list of SSH hosts |
 
 ## Features
 
@@ -42,6 +44,33 @@ Without nix: `apt install tk tcllib` (or equivalent) and run `wish tkincus.tcl`.
 Keys: F5 refresh, Ctrl+N new, Del delete, Enter/double-click details,
 Esc closes the details window, Ctrl+Q quit.
 
+## SSH hosts
+
+Hosts that don't expose the Incus API over HTTPS can be added over SSH
+(toolbar *SSH host…*, or edit the hosts file; right-click a host to remove it):
+
+```
+# ~/.config/tkincus/hosts:  name  ssh-destination  ?incus-socket?
+box1   alice@box1.example.org
+box2   box2-alias                  /var/lib/incus/unix.socket.user
+```
+
+They are not incus remotes: tkincus runs the `incus` CLI on the host via
+`ssh dest incus …`, where the host is its own `local:` remote. Everything
+works as for remotes, including Shell and text console (`ssh -t`).
+
+- Login must work without prompts (keys or an agent): ssh runs with
+  `BatchMode=yes`; errors appear in the log and the host shows as offline.
+- On the host the ssh user needs access to Incus (group `incus-admin` for
+  full access, or `incus` for the restricted per-user socket).
+- Port, key, jump host etc. come from `~/.ssh/config`.
+- One shared ssh connection per host (`ControlMaster`, socket in
+  `$XDG_RUNTIME_DIR/tkincus/`), closed after 10 idle minutes.
+- VGA console of VMs: tkincus opens a temporary ssh forward of the host's
+  incus socket (the third field) and runs the local `incus console --type=vga`
+  through it with a throw-away client config; both are removed when the
+  viewer closes. Needs the local `incus` client and `remote-viewer` or `spicy`.
+
 ## Code layout
 
 Async calls use coroutines: `go cmd args` starts `cmd` in a coroutine, and
@@ -52,8 +81,10 @@ GUI and returns `{ok output}`. Tree item ids are `remote` and
 
 ## Tests
 
-`tests/smoke.tcl` drives the GUI end-to-end against a real daemon under Xvfb
-(see the header for the instances it expects):
+`tests/smoke.tcl` drives the GUI end-to-end against a real daemon under Xvfb.
+`tests/run.sh` creates a container `tkt-1` and a throw-away sshd on
+127.0.0.1:2222 (own keys and config in a temp dir) and removes both at the end;
+your user must be able to use incus locally (e.g. in `incus-admin`):
 
 ```sh
 TKINCUS_INCUS="sudo -n incus" tests/run.sh
