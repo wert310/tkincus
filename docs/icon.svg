@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- tkincus icon: the "container" hexagon of the GNOME Icon Development Kit
+     (CC0 1.0, https://gitlab.gnome.org/Teams/Design/icon-development-kit)
+     with "incus" written inside. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <path fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+        d="M 12.829 12.247 L 9.13763 14.3554 C 8.41368 14.7688, 7.52414 14.7647, 6.80407 14.3445 L 3.13249 12.2019 C 2.41242 11.7817, 1.97123 11.0093, 1.9751 10.1756 L 1.99486 5.92458 C 1.99873 5.09088, 2.44709 4.32257, 3.17103 3.90908 L 6.86237 1.8007 C 7.58632 1.38721, 8.47586 1.39134, 9.19593 1.81155 L 12.8675 3.95415 C 13.5876 4.37435, 14.0288 5.14679, 14.0249 5.98049 L 14.0051 10.2315 C 14.0012 11.0652, 13.5529 11.8335, 12.829 12.247 Z"/>
+  <circle cx="4.3" cy="6.4" r="0.5" fill="#000000"/>
+  <path fill="none" stroke="#000000" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round"
+        d="M 4.3 7.4 L 4.3 9.6 M 5.1 9.6 L 5.1 7.4 M 5.1 8.2 C 5.1 7.6 5.5 7.4 5.8 7.4 C 6.2 7.4 6.5 7.6 6.5 8.2 L 6.5 9.6 M 8.3 7.8 C 8.1 7.5 7.8 7.4 7.6 7.4 C 7.2 7.4 7 7.9 7 8.5 C 7 9.1 7.2 9.6 7.6 9.6 C 7.9 9.6 8.1 9.5 8.3 9.2 M 8.8 7.4 L 8.8 8.8 C 8.8 9.4 9.1 9.6 9.45 9.6 C 9.8 9.6 10.1 9.4 10.1 8.8 M 10.1 7.4 L 10.1 9.6 M 11.8 7.7 C 11.6 7.45 11.4 7.4 11.2 7.4 C 10.8 7.4 10.6 7.6 10.6 7.95 C 10.6 8.6 11.8 8.4 11.8 9.05 C 11.8 9.4 11.55 9.6 11.2 9.6 C 10.9 9.6 10.7 9.5 10.55 9.3"/>
+</svg>

@@ -34,7 +34,8 @@ nix-env -if .                       # or install for your user
 ```
 
 On NixOS: `environment.systemPackages = [ (pkgs.callPackage ./tkincus { }) ];`
-(`withVirtViewer = false` leaves out the VGA viewer).
+(`withVirtViewer = false` leaves out the VGA viewer). The package also
+installs a desktop entry and the icon.
 
 Without Nix: install Tk and tcllib, then run `wish tkincus.tcl`.
 
@@ -62,3 +63,8 @@ user needs access to Incus on the host (e.g. group `incus-admin`).
 
 `nix-shell`, then `wish tkincus.tcl`. End-to-end tests (Xvfb, local Incus):
 `tests/run.sh`.
+
+The icon is `docs/icon.svg`, based on the "container" icon of the
+[GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit)
+(CC0). Tk 8.6 reads only the PNG:
+`rsvg-convert -w 64 -h 64 docs/icon.svg -o docs/icon.png`.

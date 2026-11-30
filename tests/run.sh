@@ -66,5 +66,5 @@ printf '#!/bin/sh\nexit 0\n' > "$T/bin/remote-viewer"
 chmod +x "$T/bin/remote-viewer"
 
 TKINCUS_SSH="ssh -F $T/ssh_config" TKINCUS_HOSTS="$T/hosts" PATH="$T/bin:$PATH" \
-nix-shell -p xvfb-run imagemagick tcl tk tclPackages.tcllib --run \
+nix-shell -p xvfb-run imagemagick xprop xwininfo tcl tk tclPackages.tcllib --run \
   "timeout 360 xvfb-run -a -s '-screen 0 1280x800x24' wish tests/smoke.tcl $PWD/tkincus.tcl $OUT"

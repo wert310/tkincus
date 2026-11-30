@@ -47,6 +47,7 @@ array set form {}     ;# variables of form dialogs: "$w,$key"
 set instbuttons {}    ;# toolbar buttons that need a selected instance
 set seq 0             ;# counter for unique widget and directory names
 set jobseq 0          ;# counter for coroutine names
+set iconfile [file join [file dirname [file normalize [info script]]] docs icon.png]
 
 # ------------------------------------------------------------------- helpers
 
@@ -472,6 +473,13 @@ proc selected {} { lsearch -all -inline [.tree selection] */* }
 proc update_buttons {} {
     set state [expr {[llength [selected]] ? "!disabled" : "disabled"}]
     foreach b $::instbuttons { $b state $state }
+}
+
+# Icon of all windows: docs/icon.png (made from docs/icon.svg) next to the script.
+proc set_icon {} {
+    if {[catch {wm iconphoto . -default [image create photo -file $::iconfile]} err]} {
+        log "no window icon: [firstline $err]"
+    }
 }
 
 proc autorefresh {} {
@@ -904,6 +912,7 @@ proc main {} {
     file mkdir $::cfg(rundir)
     file attributes $::cfg(rundir) -permissions 0700
     build
+    set_icon
     refresh_all
     after [expr {max(5, $::cfg(interval)) * 1000}] autorefresh
 }

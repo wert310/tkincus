@@ -62,6 +62,9 @@ puts "== main window"
 check "remote local online" {[row local status] eq "online"}
 check "tkt-1 running with IP" {[row $T status] eq "Running" && [string match 10.* [row $T ipv4]]}
 check "host memory shown" {[string match "* / *GiB" [row local mem]]}
+# The icon property is on Tk's wrapper window, found by title.
+regexp {Window id: (0x[0-9a-f]+)} [sh {xwininfo -name tkincus}] -> wrapper
+check "window icon set (64 px)" {[string match "*Icon (64 x 64)*" [sh "xprop -id $wrapper _NET_WM_ICON"]]}
 check "columns" {[.tree cget -columns] eq {status type ipv4 mem cpu}}
 check "toolbar glyphs" {[[lindex $::instbuttons 0] cget -text] eq "\u25b6 Start"}
 check "no glyphs in instance menu" {[.instmenu entrycget 0 -label] eq "Start"}
