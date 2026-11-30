@@ -5,6 +5,8 @@ It shells out to the `incus` CLI, so remotes, certificates and projects come
 from your normal client config (`incus remote list`). Only remotes with
 protocol `incus` are shown (image servers are skipped).
 
+![tkincus main window with a local remote and an SSH host, and the details window of an instance](docs/screen.png)
+
 ## Install and run
 
 With Nix:
