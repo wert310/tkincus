@@ -5,19 +5,30 @@ It shells out to the `incus` CLI, so remotes, certificates and projects come
 from your normal client config (`incus remote list`). Only remotes with
 protocol `incus` are shown (image servers are skipped).
 
-## Run
+## Install and run
+
+With Nix:
 
 ```sh
-nix-shell          # tcl, tk, tcllib
-wish tkincus.tcl
+nix-build && ./result/bin/tkincus   # build and run
+nix-env -if .                       # or install for your user
 ```
 
-Without nix: `apt install tk tcllib` (or equivalent) and run `wish tkincus.tcl`.
+On NixOS, or in an overlay:
+`environment.systemPackages = [ (pkgs.callPackage ./tkincus { }) ];`.
+The `tkincus` wrapper brings Tk and tcllib, and appends the incus client,
+ssh, xterm and remote-viewer to `PATH` (versions already on your `PATH` win).
+`withVirtViewer = false` leaves out remote-viewer and its GTK/SPICE closure.
+
+`default.nix` is also the development shell: `nix-shell` gives tk and
+tcllib, then `wish tkincus.tcl`.
+
+Without Nix: `apt install tk tcllib` (or equivalent) and run `wish tkincus.tcl`.
 
 | Variable        | Default                  | Meaning |
 |-----------------|--------------------------|---------|
 | `TKINCUS_INCUS` | `incus`                  | command prefix for incus, e.g. `sudo -n incus` |
-| `TKINCUS_TERM`  | `x-terminal-emulator -e` | terminal prefix for Shell/Console; the incus argv is appended (e.g. `foot`, `kitty`, `xterm -e`) |
+| `TKINCUS_TERM`  | `xterm -e`               | terminal prefix for Shell/Console; the incus argv is appended (e.g. `foot`, `kitty`, `alacritty -e`) |
 | `TKINCUS_SSH`   | `ssh`                    | ssh command prefix for SSH hosts (e.g. `ssh -F ~/.ssh/other_config`) |
 | `TKINCUS_HOSTS` | `~/.config/tkincus/hosts` | list of SSH hosts |
 
@@ -32,7 +43,10 @@ Without nix: `apt install tk tcllib` (or equivalent) and run `wish tkincus.tcl`.
 - Toolbar / right-click (multi-selection works): start, stop, force stop,
   restart, pause, resume, shell, console (VGA for VMs, text in a terminal for
   containers), details, settings, delete.
-- New instance on any remote: image, VM, CPU/memory limits, profiles, start or not.
+- New instance on any connection: image, VM, CPU/memory limits, profiles, start
+  or not. The image list comes from the connection's `images:` server (for its
+  host's architecture), fetched when the dialog is first opened; any other
+  image can be typed in.
 - **Settings…**: CPU/memory limits, autostart, description, profiles; shows
   the value inherited from profiles; empty = unset. Only changed values are sent.
 - **Details** window (double-click / Enter): Info (`incus info`), YAML

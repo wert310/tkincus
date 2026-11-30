@@ -25,13 +25,16 @@ proc idle {} {
 proc sh {cmd} { exec sh -c $cmd 2>@1 }
 proc cfgget {key} { sh "sudo -n incus config get tkt-1 $key" }
 proc row {id col} { .tree set $id $col }
-# Answer the next form with the given values.
-proc answer {vals} {
-    after 300 [list apply {{vals} {
-        set w [lindex [lsort -dictionary [lsearch -all -inline [winfo children .] .form*]] end]
-        foreach {k v} $vals { set ::form($w,$k) $v }
-        set ::form($w,done) 1
-    }} $vals]
+# Answer the next form with the given values, as soon as it appears.
+proc answer {vals} { after 300 [list answer_when_open $vals] }
+proc answer_when_open {vals} {
+    set w [lindex [lsort -dictionary [lsearch -all -inline [winfo children .] .form*]] end]
+    if {$w eq ""} {
+        after 200 [list answer_when_open $vals]
+        return
+    }
+    foreach {k v} $vals { set ::form($w,$k) $v }
+    set ::form($w,done) 1
 }
 # Message boxes are answered "yes" and recorded.
 rename tk_messageBox _tk_messageBox
@@ -131,6 +134,8 @@ puts "== launch, delete"
 answer {conn self name tkt-4 image images:alpine/3.22 mem 256MiB start 0}
 act_launch; idle
 check "tkt-4 created with limit" {[.tree exists self/default/tkt-4] && [string match "* / 256MiB" [row self/default/tkt-4 mem]]}
+check "image list from the CLI" {"images:alpine/3.22" in $::images(self) && [llength $::images(self)] > 20}
+check "image list without other architectures" {[lsearch -glob $::images(self) */arm64] < 0}
 .tree selection set self/default/tkt-4
 act_delete; idle
 check "tkt-4 deleted" {![.tree exists self/default/tkt-4]}
@@ -148,6 +153,7 @@ foreach geom {800x500 1250x650} {
 wm geometry . 1150x650
 
 puts "== shell / console commands"
+check "default terminal is xterm" {$cfg(term) eq "xterm -e"}
 set cfg(term) [list sh -c {echo "$@" >> /tmp/tkincus-term.out} x]
 file delete /tmp/tkincus-term.out
 .tree selection set $T

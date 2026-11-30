@@ -14,7 +14,7 @@
 #
 # Environment
 #   TKINCUS_INCUS  incus command prefix      (default "incus", e.g. "sudo -n incus")
-#   TKINCUS_TERM   terminal command prefix   (default "x-terminal-emulator -e")
+#   TKINCUS_TERM   terminal command prefix   (default "xterm -e")
 #   TKINCUS_SSH    ssh command prefix        (default "ssh")
 #   TKINCUS_HOSTS  SSH hosts file            (default ~/.config/tkincus/hosts)
 
@@ -29,19 +29,18 @@ proc getenv {name default} {
 
 array set cfg [list \
     incus       [getenv TKINCUS_INCUS incus] \
-    term        [getenv TKINCUS_TERM "x-terminal-emulator -e"] \
+    term        [getenv TKINCUS_TERM "xterm -e"] \
     ssh         [getenv TKINCUS_SSH ssh] \
     hostsfile   [getenv TKINCUS_HOSTS [file join $::env(HOME) .config tkincus hosts]] \
     rundir      [expr {[info exists ::env(XDG_RUNTIME_DIR)]
                        ? "$::env(XDG_RUNTIME_DIR)/tkincus" : "/tmp/tkincus-$::tcl_platform(user)"}] \
     timeout     20000 \
     interval    30 \
-    allprojects 0 \
-    images      {images:debian/13 images:debian/12 images:ubuntu/24.04
-                 images:alpine/3.22 images:fedora/42 images:archlinux}]
+    allprojects 0]
 
 set hosts {}          ;# SSH hosts: name -> {dest ssh-destination sock incus-socket}
 array set busy {}     ;# connection -> 1, or "again", while it is being refreshed
+array set images {}   ;# connection -> image aliases offered for new instances
 array set win {}      ;# instance id -> its details window
 array set status {}   ;# details window -> its status line
 array set form {}     ;# variables of form dialogs: "$w,$key"
@@ -553,15 +552,42 @@ proc vga_over_ssh {id} {
 proc act_details {} { foreach id [selected] { details $id } }
 proc act_settings {} { foreach id [selected] { go settings $id } }
 
-proc act_launch {} {
+proc act_launch {} { go launch }
+
+# Image aliases of the "images:" server known to conn's incus CLI, for the
+# architecture of conn's host: the shortest alias of each image.  Cached per
+# connection; empty if conn is offline or the list cannot be fetched.
+proc image_aliases {conn} {
+    if {[info exists ::images($conn)]} { return $::images($conn) }
+    if {![.tree exists $conn] || [.tree set $conn status] ne "online"} { return {} }
+    lassign [incus_json $conn query [ref $conn]:/1.0] ok server
+    set filter [jget $server environment kernel_architecture]
+    if {$filter ne ""} { set filter architecture=$filter }
+    lassign [incus -t 5000 $conn image list images: {*}$filter --format json] ok out
+    if {!$ok || [catch {json::json2dict $out} list]} { return {} }
+    set aliases {}
+    foreach image $list {
+        set names [lmap a [jget $image aliases] {jget $a name}]
+        if {![llength $names]} continue
+        set shortest [lindex [lsort -integer -index 0 [lmap n $names {list [string length $n] $n}]] 0 1]
+        lappend aliases images:$shortest
+    }
+    set ::images($conn) [lsort -unique -dictionary $aliases]
+}
+
+# Coroutine: the "New instance" dialog.  The image list comes from the
+# selected connection (fetched the first time, so the dialog may take a
+# moment); any other image can be typed in.
+proc launch {} {
     set conns [.tree children {}]
     set conn [conn_of [lindex [.tree selection] 0]]
     if {$conn eq ""} { set conn [lindex $conns 0] }
+    set images [image_aliases $conn]
     set f [form "New instance" [list \
         [list conn     Connection                         combo  $conn $conns] \
         [list project  "Project (empty = default)"        entry  ""] \
         [list name     "Name (empty = random)"            entry  ""] \
-        [list image    Image                              ecombo [lindex $::cfg(images) 0] $::cfg(images)] \
+        [list image    Image                              ecombo "" $images] \
         [list vm       "Virtual machine"                  check  0] \
         [list cpu      "CPU limit"                        entry  ""] \
         [list mem      "Memory limit (e.g. 2GiB)"         entry  ""] \
@@ -575,7 +601,7 @@ proc act_launch {} {
     if {$cpu ne ""}     { lappend argv -c limits.cpu=$cpu }
     if {$mem ne ""}     { lappend argv -c limits.memory=$mem }
     foreach prof $profiles { lappend argv -p $prof }
-    go act_run $conn "create $image on $conn" {*}$argv
+    act_run $conn "create $image on $conn" {*}$argv
 }
 
 # Coroutine: edit limits, autostart, description and profiles of instance id.
