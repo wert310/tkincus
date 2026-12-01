@@ -45,6 +45,7 @@ array set win {}      ;# instance id -> its details window
 array set status {}   ;# details window -> its status line
 array set form {}     ;# variables of form dialogs: "$w,$key"
 set instbuttons {}    ;# toolbar buttons that need a selected instance
+set showlog 1         ;# View > Show log
 set seq 0             ;# counter for unique widget and directory names
 set jobseq 0          ;# counter for coroutine names
 set iconfile [file join [file dirname [file normalize [info script]]] docs icon.png]
@@ -359,34 +360,45 @@ proc inst_row {conn inst} {
     set p      [jget $inst project]
     set n      [jget $inst name]
     set label  [expr {$p eq "default" ? $n : "$n ($p)"}]
-    list $conn/$p/$n $label $status [list $status $type [join $ips ", "] $mem \
+    set state  [string trim "[jget $::STATE_GLYPHS $status] $status"]
+    list $conn/$p/$n $label $status [list $state $type [join $ips ", "] $mem \
         [expr {$cpu eq "" ? "—" : $cpu}]]
 }
 
 # --------------------------------------------------------------- main window
 
-# Actions: label, toolbar glyph, where, command.  where: t = toolbar,
-# i = instance menu (needs a selected instance), c = connection menu.
+# Actions: label, toolbar glyph, where, menu, command.
+# where: t = toolbar, d = in the drop-down next to the previous toolbar
+# button, i = instance menu (needs a selected instance), c = connection menu.
+# menu: menu of the menu bar ("-" = none).  "-" as label is a separator.
 set ACTIONS [subst -nocommands -novariables {
-    New…                \u271a  tc  act_launch
-    "Add SSH host…"     \u21c4  tc  act_add_host
-    "Remove SSH host…"  {}      c   act_remove_host
-    Refresh             \u21bb  tc  refresh_all
-    -                   {}      ti  {}
-    Start               \u25b6  ti  {act start}
-    Stop                \u25a0  ti  {act stop}
-    "Force stop"        {}      i   {act stop --force}
-    Restart             \u27f3  ti  {act restart}
-    Pause               {}      i   {act pause}
-    Resume              {}      i   {act resume}
-    -                   {}      ti  {}
-    Shell               \u276f  ti  act_shell
-    Console             \u25a3  ti  act_console
-    Details             \u2139  ti  act_details
-    Settings…           {}      i   act_settings
-    -                   {}      ti  {}
-    Delete…             \u2716  ti  act_delete
+    New…                \u271a  tc  File      act_launch
+    "Add SSH host…"     {}      c   File      act_add_host
+    "Remove SSH host…"  {}      c   File      act_remove_host
+    -                   {}      {}  File      {}
+    Quit                {}      {}  File      quit
+    -                   {}      t   -         {}
+    Open                \u2139  ti  Edit      act_details
+    Settings…           {}      i   Edit      act_settings
+    Start               \u25b6  ti  Instance  {act start}
+    Pause               \u2016  ti  Instance  {act pause}
+    Resume              {}      i   Instance  {act resume}
+    Stop                \u25a0  ti  Instance  {act stop}
+    Restart             {}      di  Instance  {act restart}
+    "Force stop"        {}      di  Instance  {act stop --force}
+    -                   {}      ti  Instance  {}
+    Shell               \u276f  ti  Instance  act_shell
+    Console             \u25a3  ti  Instance  act_console
+    -                   {}      i   -         {}
+    Delete…             {}      i   Edit      act_delete
+    Refresh             {}      c   View      refresh_all
 }]
+set ACCELERATORS {New… Ctrl+N Quit Ctrl+Q Open Enter Delete… Del Refresh F5}
+
+# Symbol shown before the state of an instance.
+set STATE_GLYPHS [subst {Running \u25b6 Stopped \u25a0 Frozen \u2016 Error \u2716}]
+
+set version 0.1.0
 
 # Relative column widths: on resize every column gets its share of the width.
 set COLUMN_WEIGHTS {#0 3  status 2  type 1  ipv4 4  mem 4  cpu 2}
@@ -397,31 +409,46 @@ proc build {} {
     ttk::style configure Treeview -rowheight [expr {[font metrics TkDefaultFont -linespace] + 6}]
     option add *tearOff 0
 
-    # toolbar and context menus, from ACTIONS
+    # menu bar, toolbar and context menus, from ACTIONS
+    menu .mb
+    . configure -menu .mb
+    foreach name {File Edit Instance View Help} {
+        .mb add cascade -label $name -underline 0 -menu [menu .mb.[string tolower $name]]
+    }
     ttk::frame .tb -padding 4
     menu .instmenu
     menu .connmenu
-    foreach {label glyph where cmd} $::ACTIONS {
-        if {$label eq "-"} {
-            pack [ttk::separator .tb.s[incr ::seq] -orient vertical] -side left -fill y -padx 4
-            if {[.instmenu index end] ne "none"} { .instmenu add separator }
-            continue
-        }
+    foreach {label glyph where menu cmd} $::ACTIONS {
         if {[string match *t* $where]} {
-            set b [ttk::button .tb.b[incr ::seq] -text [string trim "$glyph $label"] \
-                       -command $cmd -style Toolbutton]
-            pack $b -side left
-            if {[string match *i* $where]} { lappend ::instbuttons $b }
+            if {$label eq "-"} {
+                pack [ttk::separator .tb.s[incr ::seq] -orient vertical] -side left -fill y -padx 4
+            } else {
+                set b [ttk::button .tb.b[incr ::seq] -text [string trim "$glyph $label"] \
+                           -command $cmd -style Toolbutton]
+                pack $b -side left
+                if {[string match *i* $where]} { lappend ::instbuttons $b }
+            }
         }
-        if {[string match *i* $where]} { .instmenu add command -label $label -command $cmd }
-        if {[string match *c* $where]} { .connmenu add command -label $label -command $cmd }
+        if {[string match *d* $where]} {
+            if {![winfo exists .tb.more]} {
+                ttk::menubutton .tb.more -text \u25be -style Toolbutton -menu .tb.more.m
+                menu .tb.more.m
+                pack .tb.more -side left
+                lappend ::instbuttons .tb.more
+            }
+            menu_item .tb.more.m $label $cmd
+        }
+        if {[string match *i* $where]} { menu_item .instmenu $label $cmd }
+        if {[string match *c* $where]} { menu_item .connmenu $label $cmd }
+        if {$menu ne "-"} { menu_item .mb.[string tolower $menu] $label $cmd }
     }
-    pack [ttk::label .tb.ivu -text s] \
-         [ttk::spinbox .tb.iv -from 0 -to 3600 -increment 5 -width 5 \
-              -textvariable cfg(interval)] \
-         [ttk::label .tb.ivl -text "Auto-refresh:"] -side right
-    pack [ttk::checkbutton .tb.allp -text "All projects" -variable cfg(allprojects) \
-              -command refresh_all] -side right -padx 8
+    .mb.view add checkbutton -label "All projects" -variable cfg(allprojects) -command refresh_all
+    .mb.view add cascade -label Auto-refresh -menu [menu .mb.view.auto]
+    foreach s {0 10 30 60} {
+        .mb.view.auto add radiobutton -label [expr {$s ? "$s s" : "Off"}] -variable cfg(interval) -value $s
+    }
+    .mb.view add checkbutton -label "Show log" -variable ::showlog -command show_log
+    .mb.help add command -label About -command about
 
     # instance tree
     ttk::frame .main
@@ -461,6 +488,24 @@ proc build {} {
     bind . <Control-q> quit
     wm protocol . WM_DELETE_WINDOW quit
     update_buttons
+}
+
+# Add a command (or, for label "-", a separator) to menu m.
+proc menu_item {m label cmd} {
+    if {$label ne "-"} {
+        $m add command -label $label -command $cmd -accelerator [jget $::ACCELERATORS $label]
+    } elseif {[$m index end] ne "none"} {
+        $m add separator
+    }
+}
+
+proc show_log {} {
+    if {$::showlog} { pack .log -side bottom -fill x -before .main } else { pack forget .log }
+}
+
+proc about {} {
+    tk_messageBox -parent . -icon info -title "About tkincus" -message "tkincus $::version" \
+        -detail "A minimal virt-manager-like GUI for Incus on several machines.\n\nIcon based on the GNOME Icon Development Kit (CC0)."
 }
 
 proc resize_columns {width} {

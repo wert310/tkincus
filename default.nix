@@ -10,7 +10,13 @@
 }:
 
 let
-  inherit (pkgs) lib tk tclPackages;
+  inherit (pkgs) lib tclPackages;
+  # Tk computes screen positions (where menus and drop-downs open) without
+  # the border a non-reparenting window manager like dwm gives the window,
+  # so they appear that many pixels up and left.
+  tk = pkgs.tk.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./tk-wm-border.patch ];
+  });
   runtimePath = lib.makeBinPath (
     [
       pkgs.incus.client

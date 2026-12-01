@@ -25,6 +25,8 @@ proc idle {} {
 proc sh {cmd} { exec sh -c $cmd 2>@1 }
 proc cfgget {key} { sh "sudo -n incus config get tkt-1 $key" }
 proc row {id col} { .tree set $id $col }
+# State of an instance row, without the symbol in front of it.
+proc state {id} { lindex [row $id status] end }
 # Answer the next form with the given values, as soon as it appears.
 proc answer {vals} { after 300 [list answer_when_open $vals] }
 proc answer_when_open {vals} {
@@ -60,14 +62,23 @@ shot 01-main
 
 puts "== main window"
 check "remote local online" {[row local status] eq "online"}
-check "tkt-1 running with IP" {[row $T status] eq "Running" && [string match 10.* [row $T ipv4]]}
+check "tkt-1 running with IP" {[state $T] eq "Running" && [string match 10.* [row $T ipv4]]}
+check "state with symbol" {[row $T status] eq "\u25b6 Running"}
 check "host memory shown" {[string match "* / *GiB" [row local mem]]}
 # The icon property is on Tk's wrapper window, found by title.
 regexp {Window id: (0x[0-9a-f]+)} [sh {xwininfo -name tkincus}] -> wrapper
 check "window icon set (64 px)" {[string match "*Icon (64 x 64)*" [sh "xprop -id $wrapper _NET_WM_ICON"]]}
 check "columns" {[.tree cget -columns] eq {status type ipv4 mem cpu}}
-check "toolbar glyphs" {[[lindex $::instbuttons 0] cget -text] eq "\u25b6 Start"}
-check "no glyphs in instance menu" {[.instmenu entrycget 0 -label] eq "Start"}
+set texts [lmap b $::instbuttons {$b cget -text}]
+check "toolbar like virt-manager" {$texts eq [list "\u2139 Open" "\u25b6 Start" "\u2016 Pause" "\u25a0 Stop" "\u25be" "\u276f Shell" "\u25a3 Console"]}
+check "Stop drop-down" {[.tb.more.m entrycget 0 -label] eq "Restart" && [.tb.more.m entrycget 1 -label] eq "Force stop"}
+check "no glyphs in instance menu" {[.instmenu entrycget 0 -label] eq "Open"}
+check "menu bar" {[lmap i {0 1 2 3 4} {.mb entrycget $i -label}] eq {File Edit Instance View Help}}
+check "accelerators shown" {[.mb.file entrycget 0 -accelerator] eq "Ctrl+N"}
+set ::showlog 0; show_log; update
+check "View > Show log hides the log" {![winfo ismapped .log]}
+set ::showlog 1; show_log; update
+check "View > Show log shows it again" {[winfo ismapped .log]}
 check "toolbar disabled without selection" {[[lindex $::instbuttons 0] instate disabled]}
 .tree selection set $T
 update
@@ -75,10 +86,10 @@ check "toolbar enabled with selection" {![[lindex $::instbuttons 0] instate disa
 
 puts "== stop / start"
 act stop; idle
-check "tkt-1 stopped" {[row $T status] eq "Stopped"}
+check "tkt-1 stopped" {[state $T] eq "Stopped"}
 check "selection kept across refresh" {[.tree selection] eq $T}
 act start; idle
-check "tkt-1 running again" {[row $T status] eq "Running"}
+check "tkt-1 running again" {[state $T] eq "Running"}
 
 puts "== settings"
 answer {limits.cpu 1 limits.memory 300MiB description "set by test"}
@@ -197,9 +208,9 @@ check "stdin through ssh" {$ok && $out eq "line 1\nit's \$HOME\n"}
 
 .tree selection set $S
 act stop; idle
-check "stop through ssh" {[sh {sudo -n incus list tkt-1 -f csv -c s}] eq "STOPPED" && [row $S status] eq "Stopped"}
+check "stop through ssh" {[sh {sudo -n incus list tkt-1 -f csv -c s}] eq "STOPPED" && [state $S] eq "Stopped"}
 act start; idle
-check "start through ssh" {[row $S status] eq "Running"}
+check "start through ssh" {[state $S] eq "Running"}
 answer {limits.memory 200MiB}
 act_settings; idle
 check "settings through ssh" {[cfgget limits.memory] eq "200MiB"}

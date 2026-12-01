@@ -65,6 +65,10 @@ mkdir "$T/bin"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/remote-viewer"
 chmod +x "$T/bin/remote-viewer"
 
+# Tk and tcllib as in the package (default.nix), plus the test tools.
 TKINCUS_SSH="ssh -F $T/ssh_config" TKINCUS_HOSTS="$T/hosts" PATH="$T/bin:$PATH" \
-nix-shell -p xvfb-run imagemagick xprop xwininfo tcl tk tclPackages.tcllib --run \
+nix-shell -E 'with import <nixpkgs> {}; mkShell {
+    inputsFrom = [ (import ./default.nix {}) ];
+    packages = [ xvfb-run imagemagick xprop xwininfo ];
+  }' --run \
   "timeout 360 xvfb-run -a -s '-screen 0 1280x800x24' wish tests/smoke.tcl $PWD/tkincus.tcl $OUT"

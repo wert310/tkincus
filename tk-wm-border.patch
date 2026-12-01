@@ -1,0 +1,21 @@
+--- a/unix/tkUnixWm.c
++++ b/unix/tkUnixWm.c
+@@ -4075,8 +4075,16 @@
+ 		+ 2*configEventPtr->border_width;
+ 	wmPtr->parentHeight = configEventPtr->height
+ 		+ 2*configEventPtr->border_width;
+-	wrapperPtr->changes.x = wmPtr->x = configEventPtr->x;
+-	wrapperPtr->changes.y = wmPtr->y = configEventPtr->y;
++	/*
++	 * x and y are the outer corner of the border that a non-reparenting
++	 * window manager may give the window (e.g. dwm): its contents, and
++	 * so the root coordinates of the toplevel, start inside the border.
++	 */
++
++	wmPtr->x = configEventPtr->x;
++	wmPtr->y = configEventPtr->y;
++	wrapperPtr->changes.x = configEventPtr->x + configEventPtr->border_width;
++	wrapperPtr->changes.y = configEventPtr->y + configEventPtr->border_width;
+ 	if (wmPtr->flags & WM_NEGATIVE_X) {
+ 	    wmPtr->x = wmPtr->vRootWidth - (wmPtr->x + wmPtr->parentWidth);
+ 	}
