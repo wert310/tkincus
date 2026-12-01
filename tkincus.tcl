@@ -46,6 +46,7 @@ array set status {}   ;# details window -> its status line
 array set form {}     ;# variables of form dialogs: "$w,$key"
 set instbuttons {}    ;# toolbar buttons that need a selected instance
 set showlog 1         ;# View > Show log
+set ops {}            ;# running actions: id -> text of the activity indicator
 set seq 0             ;# counter for unique widget and directory names
 set jobseq 0          ;# counter for coroutine names
 set iconfile [file join [file dirname [file normalize [info script]]] docs icon.png]
@@ -95,17 +96,25 @@ proc confirm {message detail} {
 # Run a proc as a coroutine, so that it can use [run] and [incus].
 proc go {args} { coroutine ::job[incr ::jobseq] {*}$args }
 
-# Inside a coroutine: run `?-t ms? ?-in data? argv...` without blocking the
-# GUI; -t kills it after ms, -in feeds data to stdin.  Returns {ok output}:
+# Inside a coroutine: run `?-t ms? ?-in data? ?-progress cmd? argv...`
+# without blocking the GUI; -t kills it after ms, -in feeds data to stdin,
+# -progress calls cmd with each new last line of output (incus writes its
+# progress, e.g. "Retrieving image: rootfs: 45%", as \r-separated lines).
+# Returns {ok output}:
 # on success stdout, on failure the error message (stderr).  stderr goes to
 # a file, so warnings (e.g. incus's first-run notice, ssh's) never end up
 # in output that is parsed as JSON.
 proc run {args} {
     set redirect [list < /dev/null]
     set timeout 0
-    while {[lindex $args 0] in {-t -in}} {
+    set progress ""
+    while {[lindex $args 0] in {-t -in -progress}} {
         set args [lassign $args opt val]
-        if {$opt eq "-t"} { set timeout $val } else { set redirect [list << $val] }
+        switch -- $opt {
+            -t        { set timeout $val }
+            -in       { set redirect [list << $val] }
+            -progress { set progress $val }
+        }
     }
     set errfile $::cfg(rundir)/stderr-[incr ::seq]
     if {[catch {open |[list {*}$args {*}$redirect 2> $errfile] r} fh]} {
@@ -122,7 +131,10 @@ proc run {args} {
     set out ""
     while {![eof $fh]} {
         yield
-        append out [read $fh]
+        set chunk [read $fh]
+        append out $chunk
+        set lines [regexp -all -inline {[^\r\n]*[^\s][^\r\n]*} $chunk]
+        if {$progress ne "" && [llength $lines]} { {*}$progress [string trim [lindex $lines end]] }
     }
     after cancel $timer
     fconfigure $fh -blocking 1
@@ -186,7 +198,7 @@ proc incus_argv {conn tty args} {
 # the options of [run].  Returns {ok output}.
 proc incus {args} {
     set opts {}
-    while {[lindex $args 0] in {-t -in}} {
+    while {[lindex $args 0] in {-t -in -progress}} {
         set args [lassign $args opt val]
         lappend opts $opt $val
     }
@@ -209,10 +221,30 @@ proc incus_json {conn args} {
 # Inside a coroutine: run an incus command for an action on conn, log or
 # report the outcome, refresh conn.  Returns 1 on success.
 proc act_run {conn what args} {
-    lassign [incus $conn {*}$args] ok out
+    set op [incr ::seq]
+    activity $op "$what…"
+    lassign [incus -progress [list activity $op] $conn {*}$args] ok out
+    activity $op ""
     if {$ok} { log "ok: $what" } else { fail $what $out }
     refresh $conn
     return $ok
+}
+
+# Activity indicator in the toolbar: text of running action op (its last
+# line of output, or what it does), "" when it has finished.
+proc activity {op text} {
+    if {$text eq ""} { dict unset ::ops $op } else { dict set ::ops $op $text }
+    set n [dict size $::ops]
+    if {$n == 0} {
+        .tb.busy stop
+        pack forget .tb.busy .tb.busytext
+        return
+    }
+    .tb.busytext configure -text "[lindex [dict values $::ops] 0][expr {$n > 1 ? " (+[incr n -1])" : ""}]"
+    if {[winfo manager .tb.busy] eq ""} {
+        pack .tb.busy .tb.busytext -side right -padx 4
+        .tb.busy start
+    }
 }
 
 # Start a program in the background (terminals, VGA console).
@@ -416,6 +448,8 @@ proc build {} {
         .mb add cascade -label $name -underline 0 -menu [menu .mb.[string tolower $name]]
     }
     ttk::frame .tb -padding 4
+    ttk::progressbar .tb.busy -mode indeterminate -length 80
+    ttk::label .tb.busytext -width 50
     menu .instmenu
     menu .connmenu
     foreach {label glyph where menu cmd} $::ACTIONS {
@@ -643,7 +677,10 @@ proc launch {} {
     set conns [.tree children {}]
     set conn [conn_of [lindex [.tree selection] 0]]
     if {$conn eq ""} { set conn [lindex $conns 0] }
+    set op [incr ::seq]
+    activity $op "loading the image list of $conn…"
     set images [image_aliases $conn]
+    activity $op ""
     set f [form "New instance" [list \
         [list conn     Connection                         combo  $conn $conns] \
         [list project  "Project (empty = default)"        entry  ""] \

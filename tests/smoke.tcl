@@ -25,6 +25,8 @@ proc idle {} {
 proc sh {cmd} { exec sh -c $cmd 2>@1 }
 proc cfgget {key} { sh "sudo -n incus config get tkt-1 $key" }
 proc row {id col} { .tree set $id $col }
+# Text of the activity indicator, "" when hidden.
+proc busy {} { expr {[winfo manager .tb.busy] ne "" ? [.tb.busytext cget -text] : ""} }
 # State of an instance row, without the symbol in front of it.
 proc state {id} { lindex [row $id status] end }
 # Answer the next form with the given values, as soon as it appears.
@@ -176,7 +178,9 @@ sh {sudo -n incus config unset tkt-1 user.test}
 puts "== launch, delete"
 .tree selection set self
 answer {conn self name tkt-4 image images:alpine/3.22 mem 256MiB start 0}
-act_launch; idle
+act_launch
+check "indicator while loading the image list" {[busy] eq "loading the image list of self\u2026"}
+idle
 check "tkt-4 created with limit" {[.tree exists self/default/tkt-4] && [string match "* / 256MiB" [row self/default/tkt-4 mem]]}
 check "image list from the CLI" {"images:alpine/3.22" in $::images(self) && [llength $::images(self)] > 20}
 check "image list without other architectures" {[lsearch -glob $::images(self) */arm64] < 0}
@@ -195,6 +199,19 @@ go apply {{} { set ::result [incus_json local list nosuchremote: --format json] 
 idle
 check "errors still report stderr" {![lindex $::result 0] && [string match "*nosuchremote*" [lindex $::result 1]]}
 set cfg(incus) $saved
+
+puts "== activity indicator"
+# A slow action that writes progress like incus launch (\r-separated).
+check "no indicator when idle" {[busy] eq ""}
+set saved $cfg(incus)
+set cfg(incus) [list sh -c {sleep 0.5; printf 'Retrieving image: rootfs: 42%% (1MB/s)\r'; sleep 1.5} x]
+go act_run local "create test image on local" launch images:test local:x
+set cfg(incus) $saved
+check "indicator shows the action at first" {[busy] eq "create test image on local\u2026"}
+sleep 1000
+check "then the progress output" {[busy] eq "Retrieving image: rootfs: 42% (1MB/s)"}
+idle
+check "indicator gone when done" {[busy] eq ""}
 
 puts "== table layout"
 foreach geom {800x500 1250x650} {
