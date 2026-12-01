@@ -91,30 +91,62 @@ check "selection kept across refresh" {[.tree selection] eq $T}
 act start; idle
 check "tkt-1 running again" {[state $T] eq "Running"}
 
-puts "== settings"
-answer {limits.cpu 1 limits.memory 300MiB description "set by test"}
+puts "== details window: settings page"
+# Set fields of the Settings page of window w.
+proc fields {w vals} { foreach {k v} $vals { field $w $k $v } }
 act_settings; idle
-check "limits applied" {[cfgget limits.memory] eq "300MiB" && [cfgget limits.cpu] eq "1"}
-check "description applied" {[cfgget "description --property"] eq "set by test"}
-check "tree shows limit" {[string match "* / 300MiB" [row $T mem]]}
-answer {limits.cpu "" limits.memory "" description ""}
-act_settings; idle
-check "limits unset" {[cfgget limits.memory] eq ""}
-answer {limits.cpu banana}
-act_settings; idle
-check "bad value reported" {[string match "update*failed" $::lastmsg]}
-
-puts "== details: yaml"
-act_details; idle
 set w $::win($T)
-check "opens on the Info tab" {[$w.nb select] eq "$w.nb.info"}
-check "info loaded" {[string match "Name: tkt-1*" [$w.nb.info.t get 1.0 end]]}
-set t $w.nb.yaml.t
+check "Edit > Settings opens the Settings page" {[$w.side selection] eq "settings"}
+check "settings page loaded" {[info exists ::loaded($w)] && [field $w profiles] eq "default"}
+update
+set f $w.p.settings
+check "fields fill the width" {[winfo width $f.v1] > [winfo width $f] / 2}
+check "autostart is a check box, description a text" {[winfo class $f.v3] eq "TCheckbutton" && [winfo class $f.v4] eq "Text"}
+check "autostart shows false when unset" {[field $w boot.autostart] eq "false"}
+fields $w {limits.cpu 1 limits.memory 300MiB boot.autostart true description "set by test\nsecond line"}
+go details_apply $w $T; idle
+check "limits applied" {[cfgget limits.memory] eq "300MiB" && [cfgget limits.cpu] eq "1"}
+check "autostart applied" {[cfgget boot.autostart] eq "true" && [field $w boot.autostart] eq "true"}
+check "two-line description applied" {[cfgget "description --property"] eq "set by test\nsecond line"}
+check "tree shows limit" {[string match "* / 300MiB" [row $T mem]]}
+check "page shows the applied values" {$::page($w,limits.memory) eq "300MiB"}
+fields $w {limits.cpu "" limits.memory "" boot.autostart false description ""}
+go details_apply $w $T; idle
+check "limits unset" {[cfgget limits.memory] eq ""}
+check "autostart set to false" {[cfgget boot.autostart] eq "false"}
+fields $w {limits.cpu banana}
+go details_apply $w $T; idle
+check "bad value reported" {[string match "update*failed" $::lastmsg]}
+check "a failed apply keeps the values to correct" {$::page($w,limits.cpu) eq "banana"}
+details_fill $w
+check "Revert" {$::page($w,limits.cpu) eq ""}
+
+puts "== details window: toolbar"
+details_act $w $T stop; idle
+check "Stop from the details window" {[state $T] eq "Stopped" && [string match "*STOPPED*" [$w.p.info.t get 1.0 end]]}
+details_act $w $T start; idle
+check "Start from the details window" {[state $T] eq "Running"}
+check "details toolbar" {[lmap b [winfo children $w.tb] {expr {[winfo class $b] eq "TButton" ? [$b cget -text] : [continue]}}] eq [list "\u25b6 Start" "\u2016 Pause" "\u25a0 Stop" "\u27f3 Restart" "Force stop" "\u276f Shell" "\u25a3 Console"]}
+check "sidebar order" {[$w.side children {}] eq {info settings yaml snap}}
+
+puts "== details window: info, yaml"
+details $T info
+check "reopen raises the same window, Info page" {$::win($T) eq $w && [$w.side selection] eq "info"}
+check "info loaded" {[string match "Name: tkt-1*" [$w.p.info.t get 1.0 end]]}
+check "info highlighted" {"key" in [$w.p.info.t tag names 1.0]}
+set t $w.p.yaml.t
 set yaml [$t get 1.0 end-1c]
 $t delete 1.0 end
 $t insert end [string map [list "config:\n" "config:\n  user.test: yaml-ok\n"] $yaml]
 go details_load $w $T; idle
 check "unsaved edits survive reload" {[string match *yaml-ok* [$t get 1.0 end]]}
+check "yaml highlighted" {"key" in [$t tag names 1.0] && [llength [$t tag ranges string]] > 0}
+$t insert 1.0 "  new.key: 'x'\n"
+focus -force $t
+update
+event generate $t <KeyRelease>
+check "highlighting follows edits" {"key" in [$t tag names 1.2] && "string" in [$t tag names 1.12]}
+$t delete 1.0 2.0
 go details_save $w $T; idle
 check "yaml saved" {[cfgget user.test] eq "yaml-ok" && ![$t edit modified]}
 $t insert 1.0 "not: valid: yaml\n"
@@ -122,23 +154,21 @@ go details_save $w $T; idle
 check "invalid yaml reported, edits kept" {[string match "saving YAML*" $::lastmsg] && [string match not:* [$t get 1.0 end]]}
 details_reload $w $T 1; idle
 check "discard restores yaml" {![string match not:* [$t get 1.0 end]]}
-$w.nb select $w.nb.yaml
+$w.side selection set yaml
 shot 02-yaml
 
 puts "== details: snapshots"
 answer {name snapA}
 go snap_create $w $T; idle
-check "snapshot created" {[$w.nb.snap.t exists snapA]}
-$w.nb.snap.t selection set snapA
+check "snapshot created" {[$w.p.snap.t exists snapA] && [$w.side item snap -text] eq "Snapshots (1)"}
+$w.p.snap.t selection set snapA
 go snap_restore $w $T; idle
 check "snapshot restored" {[string match "*ok: restore $T/snapA*" [.log get 1.0 end]]}
-$w.nb select $w.nb.snap
+$w.side selection set snap
 shot 03-snapshots
-$w.nb.snap.t selection set [$w.nb.snap.t children {}]
+$w.p.snap.t selection set [$w.p.snap.t children {}]
 go snap_delete $w $T; idle
-check "snapshots deleted" {[$w.nb.snap.t children {}] eq ""}
-details $T info
-check "reopen raises same window" {$::win($T) eq $w && [$w.nb select] eq "$w.nb.info"}
+check "snapshots deleted" {[$w.p.snap.t children {}] eq ""}
 details_close $w $T
 check "window closed" {![winfo exists $w]}
 sh {sudo -n incus config unset tkt-1 user.test}
@@ -211,19 +241,20 @@ act stop; idle
 check "stop through ssh" {[sh {sudo -n incus list tkt-1 -f csv -c s}] eq "STOPPED" && [state $S] eq "Stopped"}
 act start; idle
 check "start through ssh" {[state $S] eq "Running"}
-answer {limits.memory 200MiB}
 act_settings; idle
+set w $::win($S)
+fields $w {limits.memory 200MiB}
+go details_apply $w $S; idle
 check "settings through ssh" {[cfgget limits.memory] eq "200MiB"}
 sh {sudo -n incus config unset tkt-1 limits.memory}
 act_details; idle
-set w $::win($S)
-check "details through ssh" {[string match "Name: tkt-1*" [$w.nb.info.t get 1.0 end]] && [string match "*architecture:*" [$w.nb.yaml.t get 1.0 end]]}
+check "details through ssh" {[string match "Name: tkt-1*" [$w.p.info.t get 1.0 end]] && [string match "*architecture:*" [$w.p.yaml.t get 1.0 end]]}
 answer {name viassh}
 go snap_create $w $S; idle
-check "snapshot through ssh" {[$w.nb.snap.t exists viassh]}
-$w.nb.snap.t selection set viassh
+check "snapshot through ssh" {[$w.p.snap.t exists viassh]}
+$w.p.snap.t selection set viassh
 go snap_delete $w $S; idle
-check "snapshot deleted through ssh" {![$w.nb.snap.t exists viassh]}
+check "snapshot deleted through ssh" {![$w.p.snap.t exists viassh]}
 details_close $w $S
 
 file delete /tmp/tkincus-term.out
