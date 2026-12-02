@@ -39,16 +39,9 @@ installs a desktop entry and the icon.
 
 Without Nix: install Tk and tcllib, then run `wish tkincus.tcl`.
 
-## Configuration
+## SSH hosts
 
-| Variable        | Default                   | Meaning |
-|-----------------|---------------------------|---------|
-| `TKINCUS_TERM`  | `xterm -e`                | terminal for Shell/Console |
-| `TKINCUS_INCUS` | `incus`                   | incus command, e.g. `sudo -n incus` |
-| `TKINCUS_SSH`   | `ssh`                     | ssh command, e.g. `ssh -F ~/.ssh/other_config` |
-| `TKINCUS_HOSTS` | `~/.config/tkincus/hosts` | SSH hosts file |
-
-SSH hosts (*Add SSH host…*, or edit the file):
+Add them with *Add SSH host…*, or edit `~/.config/tkincus/hosts`:
 
 ```
 # name  ssh-destination  ?incus-socket?

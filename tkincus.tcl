@@ -12,40 +12,36 @@
 #     inside it [incus] yields until the command has finished.
 #   * Tree rows: a connection has the id "conn", an instance "conn/project/name".
 #
-# Environment
-#   TKINCUS_INCUS  incus command prefix      (default "incus", e.g. "sudo -n incus")
-#   TKINCUS_TERM   terminal command prefix   (default "xterm -e")
-#   TKINCUS_SSH    ssh command prefix        (default "ssh")
-#   TKINCUS_HOSTS  SSH hosts file            (default ~/.config/tkincus/hosts)
+# Preferences (Edit > Preferences…) are saved in ~/.config/tkincus/config,
+# SSH hosts in ~/.config/tkincus/hosts ($XDG_CONFIG_HOME is respected).
 
 package require Tk 8.6
 package require json
 
 # ------------------------------------------------------ configuration, state
 
-proc getenv {name default} {
-    expr {[info exists ::env($name)] ? $::env($name) : $default}
-}
-
+set confdir [file join [expr {[info exists ::env(XDG_CONFIG_HOME)]
+                               ? $::env(XDG_CONFIG_HOME) : "$::env(HOME)/.config"}] tkincus]
 array set cfg [list \
-    incus       [getenv TKINCUS_INCUS incus] \
-    term        [getenv TKINCUS_TERM "xterm -e"] \
-    ssh         [getenv TKINCUS_SSH ssh] \
-    hostsfile   [getenv TKINCUS_HOSTS [file join $::env(HOME) .config tkincus hosts]] \
+    incus       incus \
+    term        "xterm -e" \
+    ssh         ssh \
+    interval    30 \
+    allprojects 0 \
+    showlog     1 \
+    conffile    $confdir/config \
+    hostsfile   $confdir/hosts \
     rundir      [expr {[info exists ::env(XDG_RUNTIME_DIR)]
                        ? "$::env(XDG_RUNTIME_DIR)/tkincus" : "/tmp/tkincus-$::tcl_platform(user)"}] \
-    timeout     20000 \
-    interval    30 \
-    allprojects 0]
+    timeout     20000]
+set PREFS {incus term ssh interval allprojects showlog}   ;# saved in cfg(conffile)
 
 set hosts {}          ;# SSH hosts: name -> {dest ssh-destination sock incus-socket}
 array set busy {}     ;# connection -> 1, or "again", while it is being refreshed
 array set images {}   ;# connection -> image aliases offered for new instances
 array set win {}      ;# instance id -> its details window
-array set status {}   ;# details window -> its status line
 array set form {}     ;# variables of form dialogs: "$w,$key"
 set instbuttons {}    ;# toolbar buttons that need a selected instance
-set showlog 1         ;# View > Show log
 set ops {}            ;# running actions: id -> text of the activity indicator
 set seq 0             ;# counter for unique widget and directory names
 set jobseq 0          ;# counter for coroutine names
@@ -423,6 +419,8 @@ set ACTIONS [subst -nocommands -novariables {
     Console             \u25a3  ti  Instance  act_console
     -                   {}      i   -         {}
     Delete…             {}      i   Edit      act_delete
+    -                   {}      {}  Edit      {}
+    Preferences…        {}      {}  Edit      act_preferences
     Refresh             {}      c   View      refresh_all
 }]
 set ACCELERATORS {New… Ctrl+N Quit Ctrl+Q Open Enter Delete… Del Refresh F5}
@@ -476,12 +474,15 @@ proc build {} {
         if {[string match *c* $where]} { menu_item .connmenu $label $cmd }
         if {$menu ne "-"} { menu_item .mb.[string tolower $menu] $label $cmd }
     }
-    .mb.view add checkbutton -label "All projects" -variable cfg(allprojects) -command refresh_all
+    .mb.view add checkbutton -label "All projects" -variable cfg(allprojects) \
+        -command {save_prefs; refresh_all}
     .mb.view add cascade -label Auto-refresh -menu [menu .mb.view.auto]
     foreach s {0 10 30 60} {
-        .mb.view.auto add radiobutton -label [expr {$s ? "$s s" : "Off"}] -variable cfg(interval) -value $s
+        .mb.view.auto add radiobutton -label [expr {$s ? "$s s" : "Off"}] \
+            -variable cfg(interval) -value $s -command save_prefs
     }
-    .mb.view add checkbutton -label "Show log" -variable ::showlog -command show_log
+    .mb.view add checkbutton -label "Show log" -variable cfg(showlog) \
+        -command {save_prefs; show_log}
     .mb.help add command -label About -command about
 
     # instance tree
@@ -534,7 +535,7 @@ proc menu_item {m label cmd} {
 }
 
 proc show_log {} {
-    if {$::showlog} { pack .log -side bottom -fill x -before .main } else { pack forget .log }
+    if {$::cfg(showlog)} { pack .log -side bottom -fill x -before .main } else { pack forget .log }
 }
 
 proc about {} {
@@ -1099,10 +1100,46 @@ proc quit {} {
     exit
 }
 
+# Preferences file: one "key value" per line, in Tcl list syntax.  Read as
+# data, never executed; unknown keys are ignored.
+proc load_prefs {} {
+    if {[catch {open $::cfg(conffile)} f]} return
+    catch {
+        dict for {key value} [read $f] {
+            if {$key in $::PREFS} { set ::cfg($key) $value }
+        }
+    }
+    close $f
+}
+
+proc save_prefs {} {
+    file mkdir [file dirname $::cfg(conffile)]
+    set f [open $::cfg(conffile) w]
+    foreach key $::PREFS { puts $f [list $key $::cfg($key)] }
+    close $f
+}
+
+proc act_preferences {} {
+    set f [form Preferences [list \
+        [list term        "Terminal (command, e.g. xterm -e)" entry $::cfg(term)] \
+        [list incus       "Incus command"                     entry $::cfg(incus)] \
+        [list ssh         "SSH command"                       entry $::cfg(ssh)] \
+        [list interval    "Auto-refresh (seconds, 0 = off)"   combo $::cfg(interval) {0 10 30 60}] \
+        [list allprojects "All projects"                      check $::cfg(allprojects)] \
+        [list showlog     "Show log"                          check $::cfg(showlog)]]]
+    if {$f eq ""} return
+    dict for {key value} $f { set ::cfg($key) $value }
+    save_prefs
+    show_log
+    refresh_all
+}
+
 proc main {} {
     file mkdir $::cfg(rundir)
     file attributes $::cfg(rundir) -permissions 0700
+    load_prefs
     build
+    show_log
     set_icon
     refresh_all
     after [expr {max(5, $::cfg(interval)) * 1000}] autorefresh

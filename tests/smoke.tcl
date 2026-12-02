@@ -23,7 +23,9 @@ proc idle {} {
     while {[llength [info commands ::job*]]} { sleep 100 }
 }
 proc sh {cmd} { exec sh -c $cmd 2>@1 }
-proc cfgget {key} { sh "sudo -n incus config get tkt-1 $key" }
+# incus as the test runs it (tests/run.sh: $INCUS, e.g. "sudo -n incus")
+proc cli {args} { sh "$::env(INCUS) [join $args]" }
+proc cfgget {key} { cli config get tkt-1 $key }
 proc row {id col} { .tree set $id $col }
 # Text of the activity indicator, "" when hidden.
 proc busy {} { expr {[winfo manager .tb.busy] ne "" ? [.tb.busytext cget -text] : ""} }
@@ -55,7 +57,6 @@ proc incus_wait {args} {
     return $::result
 }
 
-set cfg(interval) 0
 set cfg(timeout) 5000
 set T local/default/tkt-1
 main
@@ -77,10 +78,25 @@ check "Stop drop-down" {[.tb.more.m entrycget 0 -label] eq "Restart" && [.tb.mor
 check "no glyphs in instance menu" {[.instmenu entrycget 0 -label] eq "Open"}
 check "menu bar" {[lmap i {0 1 2 3 4} {.mb entrycget $i -label}] eq {File Edit Instance View Help}}
 check "accelerators shown" {[.mb.file entrycget 0 -accelerator] eq "Ctrl+N"}
-set ::showlog 0; show_log; update
+set cfg(showlog) 0; show_log; update
 check "View > Show log hides the log" {![winfo ismapped .log]}
-set ::showlog 1; show_log; update
+set cfg(showlog) 1; show_log; update
 check "View > Show log shows it again" {[winfo ismapped .log]}
+check "preferences read from the config file" {$cfg(incus) eq $env(INCUS) && [string match "ssh -F *" $cfg(ssh)]}
+check "Preferences… in the Edit menu" {[.mb.edit entrycget end -label] eq "Preferences\u2026"}
+
+puts "== preferences"
+answer {term {foot} interval 10 showlog 0}
+act_preferences; idle
+update
+check "preferences applied" {$cfg(term) eq "foot" && $cfg(interval) == 10 && ![winfo ismapped .log]}
+set saved [sh "cat $cfg(conffile)"]
+check "preferences saved" {[string match "*term foot*" $saved] && [string match "*interval 10*" $saved]
+                           && [string match "*incus {$cfg(incus)}*" $saved]}
+answer {term {xterm -e} interval 0 showlog 1}
+act_preferences; idle
+update
+check "preferences restored" {$cfg(term) eq "xterm -e" && $cfg(interval) == 0 && [winfo ismapped .log]}
 check "toolbar disabled without selection" {[[lindex $::instbuttons 0] instate disabled]}
 .tree selection set $T
 update
@@ -173,7 +189,7 @@ go snap_delete $w $T; idle
 check "snapshots deleted" {[$w.p.snap.t children {}] eq ""}
 details_close $w $T
 check "window closed" {![winfo exists $w]}
-sh {sudo -n incus config unset tkt-1 user.test}
+cli config unset tkt-1 user.test
 
 puts "== launch, delete"
 .tree selection set self
@@ -255,7 +271,7 @@ check "stdin through ssh" {$ok && $out eq "line 1\nit's \$HOME\n"}
 
 .tree selection set $S
 act stop; idle
-check "stop through ssh" {[sh {sudo -n incus list tkt-1 -f csv -c s}] eq "STOPPED" && [state $S] eq "Stopped"}
+check "stop through ssh" {[cli list tkt-1 -f csv -c s] eq "STOPPED" && [state $S] eq "Stopped"}
 act start; idle
 check "start through ssh" {[state $S] eq "Running"}
 act_settings; idle
@@ -263,7 +279,7 @@ set w $::win($S)
 fields $w {limits.memory 200MiB}
 go details_apply $w $S; idle
 check "settings through ssh" {[cfgget limits.memory] eq "200MiB"}
-sh {sudo -n incus config unset tkt-1 limits.memory}
+cli config unset tkt-1 limits.memory
 act_details; idle
 check "details through ssh" {[string match "Name: tkt-1*" [$w.p.info.t get 1.0 end]] && [string match "*architecture:*" [$w.p.yaml.t get 1.0 end]]}
 answer {name viassh}

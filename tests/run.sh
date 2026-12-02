@@ -1,6 +1,6 @@
 #!/bin/sh
 # Headless end-to-end test (Xvfb) against the local Incus daemon:
-#   TKINCUS_INCUS="sudo -n incus" tests/run.sh
+#   INCUS="sudo -n incus" tests/run.sh
 # Creates container tkt-1 and a throw-away sshd on 127.0.0.1:2222 with its
 # own keys and config under a temp dir; removes both at the end.  The ssh
 # user must be able to use incus on this machine (e.g. in incus-admin).
@@ -11,7 +11,7 @@ OUT=${OUT:-/tmp/tkincus-test}
 mkdir -p "$OUT"
 T=$(mktemp -d /tmp/tkincus-ssh.XXXXXX)
 RUNDIR=${XDG_RUNTIME_DIR:-/tmp}/tkincus
-INCUS=${TKINCUS_INCUS:-incus}
+export INCUS=${INCUS:-incus}
 
 cleanup() {
     ssh -F "$T/ssh_config" -o ControlPath="$RUNDIR/%C" -O exit tktest 2>/dev/null || true
@@ -58,7 +58,10 @@ Host *
   IdentitiesOnly yes
   UserKnownHostsFile $T/known_hosts
 EOF
-printf 'sshhost tktest\nsshdead tkdead\n' > "$T/hosts"
+# tkincus preferences and SSH hosts, in a config dir of their own
+mkdir -p "$T/xdg/tkincus"
+printf '%s\n' "incus {$INCUS}" "ssh {ssh -F $T/ssh_config}" "interval 0" > "$T/xdg/tkincus/config"
+printf 'sshhost tktest\nsshdead tkdead\n' > "$T/xdg/tkincus/hosts"
 
 # fake VGA viewer, so tkincus does not refuse for lack of one
 mkdir "$T/bin"
@@ -66,7 +69,7 @@ printf '#!/bin/sh\nexit 0\n' > "$T/bin/remote-viewer"
 chmod +x "$T/bin/remote-viewer"
 
 # Tk and tcllib as in the package (default.nix), plus the test tools.
-TKINCUS_SSH="ssh -F $T/ssh_config" TKINCUS_HOSTS="$T/hosts" PATH="$T/bin:$PATH" \
+XDG_CONFIG_HOME="$T/xdg" PATH="$T/bin:$PATH" \
 nix-shell -E 'with import <nixpkgs> {}; mkShell {
     inputsFrom = [ (import ./default.nix {}) ];
     packages = [ xvfb-run imagemagick xprop xwininfo ];
